@@ -5,12 +5,14 @@
 #include "stackinfo.h"
 #include "debugger.h"
 #include "simplescript.h"
+#include "value.h"
+#include "command.h"
 
 bool cbScriptLoad(int argc, char* argv[])
 {
     if(argc < 2)
         return false;
-    scriptload(argv[1]);
+    ScriptLoadAwait(argv[1], false);
     return true;
 }
 
@@ -30,25 +32,70 @@ bool cbScriptMsgyn(int argc, char* argv[])
     return true;
 }
 
-bool cbInstrLog(int argc, char* argv[])
+bool cbScriptCmd(int argc, char* argv[])
 {
-    if(argc == 1)   //just log newline
+    if(IsArgumentsLessThan(argc, 2))
+        return false;
+    auto scriptcmd = strchr(argv[0], ' ');
+    if(scriptcmd == nullptr)
+        return false;
+    while(isspace(*scriptcmd))
+        scriptcmd++;
+    return ScriptCmdExecAwait(scriptcmd, false, nullptr) != ScriptCommandOutcome::Abort;
+}
+
+bool cbScriptRun(int argc, char* argv[])
+{
+    duint destline = 0;
+    if(argc > 2 && !valfromstring(argv[1], &destline, false))
+        return false;
+    return ScriptRunAwait((int)destline, false);
+}
+
+bool cbScriptExec(int argc, char* argv[])
+{
+    if(IsArgumentsLessThan(argc, 2))
+        return false;
+    return ScriptExecAwait(argv[1], false);
+}
+
+static bool cbGenericLog(int argc, char* argv[], void(*logputs)(const char* msg))
+{
+    if(argc == 1)  //just log newline
     {
-        dputs_untranslated("");
+        logputs("");
         return true;
     }
     if(argc == 2)  //inline logging: log "format {rax}"
     {
-        dputs_untranslated(stringformatinline(argv[1]).c_str());
+        logputs(stringformatinline(argv[1]).c_str());
     }
     else //log "format {0} string", arg1, arg2, argN
     {
         FormatValueVector formatArgs;
         for(auto i = 2; i < argc; i++)
             formatArgs.push_back(argv[i]);
-        dputs_untranslated(stringformat(argv[1], formatArgs).c_str());
+        logputs(stringformat(argv[1], formatArgs).c_str());
     }
     return true;
+}
+
+bool cbInstrLog(int argc, char* argv[])
+{
+    return cbGenericLog(argc, argv, [](const char* msg)
+    {
+        dputs_untranslated(msg);
+        ScriptLogLocked(msg);
+    });
+}
+
+bool cbInstrHtmlLog(int argc, char* argv[])
+{
+    return cbGenericLog(argc, argv, [](const char* msg)
+    {
+        dprint_untranslated_html(msg);
+        dprint_untranslated_html("\n");
+    });
 }
 
 bool cbInstrPrintStack(int argc, char* argv[])

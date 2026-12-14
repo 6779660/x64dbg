@@ -1,14 +1,15 @@
-#ifndef ENCODEMAP_H
-#define ENCODEMAP_H
+#pragma once
+
+#include <cstdint>
 
 #include <QObject>
-#include "Imports.h"
+#include <Imports.h>
 
 class EncodeMap : public QObject
 {
     Q_OBJECT
 public:
-    explicit EncodeMap(QObject* parent = 0);
+    explicit EncodeMap(QObject* parent = nullptr);
     ~EncodeMap();
 
     void setMemoryRegion(duint va);
@@ -19,7 +20,7 @@ public:
     void delRange(duint start, duint size);
     void delSegment(duint va);
 
-    duint getEncodeTypeSize(ENCODETYPE type)
+    static duint getEncodeTypeSize(ENCODETYPE type)
     {
         switch(type)
         {
@@ -43,6 +44,8 @@ public:
             return 16;
         case enc_ymmword:
             return 32;
+        case enc_zmmword:
+            return 64;
         case enc_real4:
             return 4;
         case enc_real8:
@@ -58,20 +61,21 @@ public:
         }
     }
 
-    bool isCode(ENCODETYPE type)
+    static bool isCode(ENCODETYPE type)
     {
         switch(type)
         {
         case enc_unknown:
         case enc_code:
         case enc_junk:
+        case enc_middle:
             return true;
         default:
             return false;
         }
     }
 
-    inline bool inBufferRange(duint addr)
+    bool inBufferRange(duint addr) const
     {
         return addr >= mBase && addr < mBase + mBufferSize;
     }
@@ -79,8 +83,6 @@ public:
 protected:
     duint mBase;
     duint mSize;
-    byte* mBuffer;
+    uint8_t* mBuffer;
     duint mBufferSize;
 };
-
-#endif // ENCODEMAP_H

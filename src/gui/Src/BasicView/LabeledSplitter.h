@@ -1,5 +1,4 @@
-#ifndef LABELEDSPLITTER_H
-#define LABELEDSPLITTER_H
+#pragma once
 
 #include <QSplitter>
 
@@ -17,16 +16,18 @@ public:
     void insertWidget(int index, QWidget* widget, const QString & name);
     void collapseLowerTabs();
     void loadFromConfig(const QString & configName);
-    QList<QString> names;
-    QList<QWidget*> m_Windows;
+
 public slots:
     void attachSlot(LabeledSplitterDetachedWindow* widget);
-    void contextMenuEvent(QContextMenuEvent* event);
+
 protected slots:
     void detachSlot();
     void collapseSlot();
-    void closeSlot();
+    void shutdownSlot();
+
 protected:
+    void contextMenuEvent(QContextMenuEvent* event) override;
+
     QMenu* mMenu;
     QAction* mExpandCollapseAction;
     QString mConfigName;
@@ -38,6 +39,8 @@ protected:
     void setupContextMenu();
 
     friend class LabeledSplitterHandle;
-};
 
-#endif //LABELEDSPLITTER_H
+private:
+    QList<QString> mNames;
+    QList<QWidget*> mWindows;
+};

@@ -6,6 +6,9 @@
 #include "_global.h"
 #include <objbase.h>
 #include <shlobj.h>
+#include <psapi.h>
+#include <thread>
+#include "DeviceNameResolver/DeviceNameResolver.h"
 
 /**
 \brief x64dbg library instance.
@@ -41,7 +44,10 @@ void* emalloc(size_t size, const char* reason)
 #endif //ENABLE_MEM_TRACE
     if(!a)
     {
-        MessageBoxW(0, L"Could not allocate memory", L"Error", MB_ICONERROR);
+        wchar_t sizeString[25];
+        swprintf_s(sizeString, L"%p bytes", (void*)size);
+        MessageBoxW(0, L"Could not allocate memory (minidump will be created)", sizeString, MB_ICONERROR);
+        __debugbreak();
         ExitProcess(1);
     }
     emalloc_count++;
@@ -184,36 +190,6 @@ bool scmp(const char* a, const char* b)
 }
 
 /**
-\brief Formats a string to hexadecimal format (removes all non-hex characters).
-\param [in,out] String to format.
-*/
-void formathex(char* string)
-{
-    int len = (int)strlen(string);
-    _strupr(string);
-    Memory<char*> new_string(len + 1, "formathex:new_string");
-    for(int i = 0, j = 0; i < len; i++)
-        if(isxdigit(string[i]))
-            j += sprintf(new_string() + j, "%c", string[i]);
-    strcpy_s(string, len + 1, new_string());
-}
-
-/**
-\brief Formats a string to decimal format (removed all non-numeric characters).
-\param [in,out] String to format.
-*/
-void formatdec(char* string)
-{
-    int len = (int)strlen(string);
-    _strupr(string);
-    Memory<char*> new_string(len + 1, "formatdec:new_string");
-    for(int i = 0, j = 0; i < len; i++)
-        if(isdigit(string[i]))
-            j += sprintf(new_string() + j, "%c", string[i]);
-    strcpy_s(string, len + 1, new_string());
-}
-
-/**
 \brief Queries if a given file exists.
 \param file Path to the file to check (UTF-8).
 \return true if the file exists on the hard drive.
@@ -241,18 +217,36 @@ bool DirExists(const char* dir)
 \param [in,out] szFileName Buffer of size MAX_PATH.
 \return true if it succeeds, false if it fails.
 */
-bool GetFileNameFromHandle(HANDLE hFile, char* szFileName)
+bool GetFileNameFromHandle(HANDLE hFile, char* szFileName, size_t nCount)
 {
     if(!hFile)
         return false;
     wchar_t wszFileName[MAX_PATH] = L"";
     if(!PathFromFileHandleW(hFile, wszFileName, _countof(wszFileName)))
         return false;
-    strcpy_s(szFileName, MAX_PATH, StringUtils::Utf16ToUtf8(wszFileName).c_str());
+
+    auto utf8 = StringUtils::Utf16ToUtf8(wszFileName);
+    if(utf8.rfind(R"(\Device\vmsmb\VSMB-)", 0) == 0)
+    {
+        // Hack for Windows Sandbox
+        auto windowsIdx = utf8.find(R"(\os\Windows\)");
+        if(windowsIdx != std::string::npos)
+        {
+            utf8 = R"(C:\)" + utf8.substr(windowsIdx + 4);
+        }
+    }
+
+    if(utf8.rfind(R"(\Device\)", 0) == 0)
+    {
+        // CreateFileW does not work on \Device\ paths directly, you need to prepend this
+        utf8.insert(0, R"(\\?\GLOBALROOT)");
+    }
+
+    strncpy_s(szFileName, nCount, utf8.c_str(), _TRUNCATE);
     return true;
 }
 
-bool GetFileNameFromProcessHandle(HANDLE hProcess, char* szFileName)
+bool GetFileNameFromProcessHandle(HANDLE hProcess, char* szFileName, size_t nCount)
 {
     wchar_t wszDosFileName[MAX_PATH] = L"";
     wchar_t wszFileName[MAX_PATH] = L"";
@@ -267,26 +261,33 @@ bool GetFileNameFromProcessHandle(HANDLE hProcess, char* szFileName)
     else
         result = !!GetModuleFileNameExW(hProcess, 0, wszFileName, _countof(wszFileName));
     if(result)
-        strcpy_s(szFileName, MAX_PATH, StringUtils::Utf16ToUtf8(wszFileName).c_str());
+        strncpy_s(szFileName, nCount, StringUtils::Utf16ToUtf8(wszFileName).c_str(), _TRUNCATE);
     return result;
 }
 
-bool GetFileNameFromModuleHandle(HANDLE hProcess, HMODULE hModule, char* szFileName)
+bool GetFileNameFromModuleHandle(HANDLE hProcess, HMODULE hModule, char* szFileName, size_t nCount)
 {
     wchar_t wszDosFileName[MAX_PATH] = L"";
     wchar_t wszFileName[MAX_PATH] = L"";
     auto result = false;
     if(GetMappedFileNameW(hProcess, hModule, wszDosFileName, _countof(wszDosFileName)))
     {
-        if(!DevicePathToPathW(wszDosFileName, wszFileName, _countof(wszFileName)))
+        if(DevicePathToPathW(wszDosFileName, wszFileName, _countof(wszFileName)))
+        {
+            // Verify the file exists - GetMappedFileNameW can return stale paths due to kernel section caching
+            // https://github.com/x64dbg/x64dbg/issues/3756
+            if(GetFileAttributesW(wszFileName) != INVALID_FILE_ATTRIBUTES)
+                result = true;
+        }
+
+        // Fall back to GetModuleFileNameExW if the path conversion failed or the file doesn't exist
+        if(!result)
             result = !!GetModuleFileNameExW(hProcess, hModule, wszFileName, _countof(wszFileName));
-        else
-            result = true;
     }
     else
         result = !!GetModuleFileNameExW(hProcess, hModule, wszFileName, _countof(wszFileName));
     if(result)
-        strcpy_s(szFileName, MAX_PATH, StringUtils::Utf16ToUtf8(wszFileName).c_str());
+        strncpy_s(szFileName, nCount, StringUtils::Utf16ToUtf8(wszFileName).c_str(), _TRUNCATE);
     return result;
 }
 
@@ -294,59 +295,18 @@ bool GetFileNameFromModuleHandle(HANDLE hProcess, HMODULE hModule, char* szFileN
 \brief Get a boolean setting from the configuration file.
 \param section The section of the setting (UTF-8).
 \param name The name of the setting (UTF-8).
-\return true if the setting was set and equals to true, otherwise returns false.
+\param defaultValue The default value if the setting is not set.
+\return The value of the setting.
 */
-bool settingboolget(const char* section, const char* name)
+bool settingboolget(const char* section, const char* name, bool defaultValue)
 {
     duint setting;
     if(!BridgeSettingGetUint(section, name, &setting))
-        return false;
-    if(setting)
-        return true;
-    return false;
-}
-
-/**
-\brief Gets file architecture.
-\param szFileName UTF-8 encoded file path.
-\return The file architecture (::arch).
-*/
-arch GetFileArchitecture(const char* szFileName)
-{
-    arch retval = notfound;
-    HANDLE hFile = CreateFileW(StringUtils::Utf8ToUtf16(szFileName).c_str(), GENERIC_READ, FILE_SHARE_READ, 0, OPEN_EXISTING, 0, 0);
-    if(hFile != INVALID_HANDLE_VALUE)
     {
-        IMAGE_DOS_HEADER idh;
-        DWORD read = 0;
-        if(ReadFile(hFile, &idh, sizeof(idh), &read, nullptr))
-        {
-            if(idh.e_magic == IMAGE_DOS_SIGNATURE)
-            {
-                IMAGE_NT_HEADERS inth;
-                memset(&inth, 0, sizeof(inth));
-                PIMAGE_NT_HEADERS pnth = nullptr;
-                if(SetFilePointer(hFile, idh.e_lfanew, nullptr, FILE_BEGIN) != INVALID_SET_FILE_POINTER)
-                {
-                    if(ReadFile(hFile, &inth, sizeof(inth), &read, nullptr))
-                        pnth = &inth;
-                    else if(ReadFile(hFile, &inth, sizeof(DWORD) + sizeof(WORD), &read, nullptr))
-                        pnth = &inth;
-                }
-                if(pnth && pnth->Signature == IMAGE_NT_SIGNATURE)
-                {
-                    if(pnth->OptionalHeader.DataDirectory[15].VirtualAddress != 0 && pnth->OptionalHeader.DataDirectory[15].Size != 0 && (pnth->FileHeader.Characteristics & IMAGE_FILE_DLL) == 0)
-                        retval = dotnet;
-                    else if(pnth->FileHeader.Machine == IMAGE_FILE_MACHINE_I386)
-                        retval = x32;
-                    else if(pnth->FileHeader.Machine == IMAGE_FILE_MACHINE_AMD64)
-                        retval = x64;
-                }
-            }
-        }
-        CloseHandle(hFile);
+        BridgeSettingSetUint(section, name, defaultValue ? 1 : 0);
+        return defaultValue;
     }
-    return retval;
+    return setting != 0;
 }
 
 /**
@@ -362,18 +322,16 @@ bool IsWow64()
 }
 
 //Taken from: http://www.cplusplus.com/forum/windows/64088/
-bool ResolveShortcut(HWND hwnd, const wchar_t* szShortcutPath, char* szResolvedPath, size_t nSize)
+//And: https://codereview.stackexchange.com/a/2917
+bool ResolveShortcut(HWND hwnd, const wchar_t* szShortcutPath, std::wstring & executable, std::wstring & arguments, std::wstring & workingDir)
 {
-    if(szResolvedPath == NULL)
-        return SUCCEEDED(E_INVALIDARG);
-
     //Initialize COM stuff
     if(!SUCCEEDED(CoInitialize(NULL)))
         return false;
 
     //Get a pointer to the IShellLink interface.
-    IShellLink* psl = NULL;
-    HRESULT hres = CoCreateInstance(CLSID_ShellLink, NULL, CLSCTX_INPROC_SERVER, IID_IShellLink, (LPVOID*)&psl);
+    IShellLinkW* psl = NULL;
+    HRESULT hres = CoCreateInstance(CLSID_ShellLink, NULL, CLSCTX_INPROC_SERVER, IID_IShellLinkW, (LPVOID*)&psl);
     if(SUCCEEDED(hres))
     {
         //Get a pointer to the IPersistFile interface.
@@ -392,12 +350,35 @@ bool ResolveShortcut(HWND hwnd, const wchar_t* szShortcutPath, char* szResolvedP
                 if(SUCCEEDED(hres))
                 {
                     //Get the path to the link target.
-                    char szGotPath[MAX_PATH] = {0};
-                    hres = psl->GetPath(szGotPath, _countof(szGotPath), NULL, SLGP_SHORTPATH);
+                    wchar_t linkTarget[MAX_PATH];
+                    hres = psl->GetPath(linkTarget, _countof(linkTarget), NULL, SLGP_RAWPATH);
+
+                    //Expand the environment variables.
+                    wchar_t expandedTarget[MAX_PATH];
+                    if(SUCCEEDED(hres))
+                    {
+                        auto expandedSize = ExpandEnvironmentStringsW(linkTarget, expandedTarget, _countof(expandedTarget));
+                        if(!expandedSize || expandedSize > _countof(expandedTarget))
+                            hres = E_FAIL;
+                    }
 
                     if(SUCCEEDED(hres))
                     {
-                        strcpy_s(szResolvedPath, nSize, szGotPath);
+                        executable = expandedTarget;
+
+                        // Extract the arguments
+                        wchar_t linkArgs[MAX_PATH];
+                        if(SUCCEEDED(psl->GetArguments(linkArgs, _countof(linkArgs))))
+                        {
+                            arguments = linkArgs;
+                        }
+
+                        // Extract the working directory
+                        wchar_t linkDir[MAX_PATH];
+                        if(SUCCEEDED(psl->GetWorkingDirectory(linkDir, _countof(linkDir))))
+                        {
+                            workingDir = linkDir;
+                        }
                     }
                 }
             }
@@ -426,4 +407,41 @@ void WaitForMultipleThreadsTermination(const HANDLE* hThread, int count, DWORD t
     WaitForMultipleObjects(count, hThread, TRUE, timeout);
     for(int i = 0; i < count; i++)
         CloseHandle(hThread[i]);
+}
+
+// This implementation supports both conventional single-cpu PC configurations
+// and multi-cpu system on NUMA (Non-uniform_memory_access) architecture
+// Original code from here: https://developercommunity.visualstudio.com/t/hardware-concurrency-returns-an-incorrect-result/350854
+duint GetThreadCount()
+{
+    duint threadCount = std::thread::hardware_concurrency();
+    DWORD length = 0;
+    if(GetLogicalProcessorInformationEx(RelationAll, nullptr, &length) || GetLastError() != ERROR_INSUFFICIENT_BUFFER)
+    {
+        return threadCount;
+    }
+
+    std::vector<uint8_t> buffer(length);
+    if(!GetLogicalProcessorInformationEx(RelationAll, (PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX)buffer.data(), &length))
+    {
+        return threadCount;
+    }
+
+    threadCount = 0;
+    for(DWORD offset = 0; offset < length;)
+    {
+        auto info = (PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX)(buffer.data() + offset);
+        if(info->Relationship == RelationProcessorCore)
+        {
+            for(WORD group = 0; group < info->Processor.GroupCount; ++group)
+            {
+                for(KAFFINITY mask = info->Processor.GroupMask[group].Mask; mask != 0; mask >>= 1)
+                {
+                    threadCount += mask & 1;
+                }
+            }
+        }
+        offset += info->Size;
+    }
+    return threadCount;
 }

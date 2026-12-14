@@ -4,7 +4,7 @@
 @brief Implements runtime database saving and loading.
 */
 
-#include "lz4\lz4file.h"
+#include "lz4/lz4file.h"
 #include "console.h"
 #include "breakpoint.h"
 #include "patches.h"
@@ -23,12 +23,20 @@
 #include "encodemap.h"
 #include "plugin_loader.h"
 #include "argument.h"
+#include "filemap.h"
 #include "debugger.h"
+#include "stringformat.h"
+#include "addresscolor.h"
 
 /**
 \brief Directory where program databases are stored (usually in \db). UTF-8 encoding.
 */
 char dbbasepath[deflen];
+
+/**
+\brief The hash of the debuggee stored in the database
+*/
+duint dbhash = 0;
 
 /**
 \brief Path of the current program database. UTF-8 encoding.
@@ -40,6 +48,8 @@ void DbSave(DbLoadSaveType saveType, const char* dbfile, bool disablecompression
     EXCLUSIVE_ACQUIRE(LockDatabase);
 
     auto file = dbfile ? dbfile : dbpath;
+    auto filename = strrchr(file, '\\');
+    auto cmdlinepath = filename ? StringUtils::sprintf("%s%s.cmdline", dbbasepath, filename) : file + String(".cmdline");
     dprintf(QT_TRANSLATE_NOOP("DBG", "Saving database to %s "), file);
     DWORD ticks = GetTickCount();
     JSON root = json_object();
@@ -47,11 +57,12 @@ void DbSave(DbLoadSaveType saveType, const char* dbfile, bool disablecompression
     // Save only command line
     if(saveType == DbLoadSaveType::CommandLine || saveType == DbLoadSaveType::All)
     {
-        CmdLineCacheSave(root);
+        CmdLineCacheSave(root, cmdlinepath);
     }
 
     if(saveType == DbLoadSaveType::DebugData || saveType == DbLoadSaveType::All)
     {
+        AddressColorCacheSave(root);
         CommentCacheSave(root);
         LabelCacheSave(root);
         BookmarkCacheSave(root);
@@ -62,6 +73,7 @@ void DbSave(DbLoadSaveType saveType, const char* dbfile, bool disablecompression
         EncodeMapCacheSave(root);
         TraceRecord.saveToDb(root);
         BpCacheSave(root);
+        ModCacheSave(root);
         WatchCacheSave(root);
 
         //save notes
@@ -82,7 +94,7 @@ void DbSave(DbLoadSaveType saveType, const char* dbfile, bool disablecompression
 
         //plugin data
         PLUG_CB_LOADSAVEDB pluginSaveDb;
-        // Some plugins may wish to change this value so that all plugins after his or her plugin will save data into plugin-supplied storage instead of the system's.
+        // Some plugins may wish to change this value so that all plugins after their plugin will save data into plugin-supplied storage instead of the system's.
         // We back up this value so that the debugger is not fooled by such plugins.
         JSON pluginRoot = json_object();
         pluginSaveDb.root = pluginRoot;
@@ -102,6 +114,13 @@ void DbSave(DbLoadSaveType saveType, const char* dbfile, bool disablecompression
         if(json_object_size(pluginRoot))
             json_object_set(root, "plugins", pluginRoot);
         json_decref(pluginRoot);
+
+        //store the file hash only if other data is saved in the database
+        if(dbhash != 0 && json_object_size(root))
+        {
+            json_object_set_new(root, "hashAlgorithm", json_string("murmurhash"));
+            json_object_set_new(root, "hash", json_hex(dbhash));
+        }
     }
 
     auto wdbpath = StringUtils::Utf8ToUtf16(file);
@@ -109,27 +128,33 @@ void DbSave(DbLoadSaveType saveType, const char* dbfile, bool disablecompression
         CopyFileW(wdbpath.c_str(), (wdbpath + L".bak").c_str(), FALSE); //make a backup
     if(json_object_size(root))
     {
-        char* jsonText = json_dumps(root, JSON_INDENT(1));
-
-        if(jsonText)
+        auto dumpSuccess = false;
+        auto hFile = CreateFileW(wdbpath.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, 0, nullptr);
+        if(hFile != INVALID_HANDLE_VALUE)
         {
-            // Dump JSON to disk (overwrite any old files)
-            if(!FileHelper::WriteAllText(file, jsonText))
+            BufferedWriter bufWriter(hFile);
+            dumpSuccess = !json_dump_callback(root, [](const char* buffer, size_t size, void* data) -> int
             {
-                dputs(QT_TRANSLATE_NOOP("DBG", "\nFailed to write database file!"));
-                json_free(jsonText);
-                json_decref(root);
-                return;
-            }
-
-            json_free(jsonText);
+                return ((BufferedWriter*)data)->Write(buffer, size) ? 0 : -1;
+            }, &bufWriter, JSON_INDENT(1));
         }
 
-        if(!disablecompression && !settingboolget("Engine", "DisableDatabaseCompression"))
+        if(!dumpSuccess)
+        {
+            String error = stringformatinline(StringUtils::sprintf("{winerror@%x}", GetLastError()));
+            dprintf(QT_TRANSLATE_NOOP("DBG", "\nFailed to write database file !(GetLastError() = %s)\n"), error.c_str());
+            json_decref(root);
+            return;
+        }
+
+        if(!disablecompression && !settingboolget("Engine", "DisableDatabaseCompression", false))
             LZ4_compress_fileW(wdbpath.c_str(), wdbpath.c_str());
     }
     else //remove database when nothing is in there
+    {
         DeleteFileW(wdbpath.c_str());
+        DeleteFileW(StringUtils::Utf8ToUtf16(cmdlinepath).c_str());
+    }
 
     dprintf(QT_TRANSLATE_NOOP("DBG", "%ums\n"), GetTickCount() - ticks);
     json_decref(root); //free root
@@ -140,12 +165,28 @@ void DbLoad(DbLoadSaveType loadType, const char* dbfile)
     EXCLUSIVE_ACQUIRE(LockDatabase);
 
     auto file = dbfile ? dbfile : dbpath;
+    // If the file is "bak", load from database backup instead
+    if(_stricmp(file, "bak") == 0)
+    {
+        String dbpath_backup(dbpath);
+        dbpath_backup.append(".bak");
+        DbLoad(loadType, dbpath_backup.c_str());
+        return;
+    }
     // If the file doesn't exist, there is no DB to load
     if(!FileExists(file))
         return;
 
     if(loadType == DbLoadSaveType::CommandLine)
+    {
         dputs(QT_TRANSLATE_NOOP("DBG", "Loading commandline..."));
+        String content;
+        if(FileHelper::ReadAllText(file + String(".cmdline"), content))
+        {
+            copyCommandLine(content.c_str());
+            return;
+        }
+    }
     else
         dprintf(QT_TRANSLATE_NOOP("DBG", "Loading database from %s "), file);
     DWORD ticks = GetTickCount();
@@ -153,8 +194,36 @@ void DbLoad(DbLoadSaveType loadType, const char* dbfile)
     // Multi-byte (UTF8) file path converted to UTF16
     WString databasePathW = StringUtils::Utf8ToUtf16(file);
 
+    // Check if we should migrate the breakpoints
+    bool migrateBreakpoints = false;
+    {
+        HANDLE hFile = CreateFileW(databasePathW.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, 0);
+        if(hFile != INVALID_HANDLE_VALUE)
+        {
+            FILETIME written;
+            if(GetFileTime(hFile, nullptr, nullptr, &written))
+            {
+                // On 2023-06-10 the default of the command condition was changed
+                SYSTEMTIME smigration = {};
+                smigration.wYear = 2023;
+                smigration.wMonth = 6;
+                smigration.wDay = 10;
+                FILETIME migration = {};
+                if(SystemTimeToFileTime(&smigration, &migration))
+                {
+                    if(CompareFileTime(&written, &migration) < 0)
+                    {
+                        dprintf(QT_TRANSLATE_NOOP("DBG", "(migrating breakpoints) "));
+                        migrateBreakpoints = true;
+                    }
+                }
+            }
+            CloseHandle(hFile);
+        }
+    }
+
     // Decompress the file if compression was enabled
-    bool useCompression = !settingboolget("Engine", "DisableDatabaseCompression");
+    bool useCompression = !settingboolget("Engine", "DisableDatabaseCompression", false);
     LZ4_STATUS lzmaStatus = LZ4_INVALID_ARCHIVE;
     {
         lzmaStatus = LZ4_decompress_fileW(databasePathW.c_str(), databasePathW.c_str());
@@ -167,22 +236,24 @@ void DbLoad(DbLoadSaveType loadType, const char* dbfile)
         }
     }
 
-    // Read the database file
-    String databaseText;
-
-    if(!FileHelper::ReadAllText(file, databaseText))
+    // Map the database file
+    FileMap<char> dbMap;
+    if(!dbMap.Map(databasePathW.c_str()))
     {
-        dputs(QT_TRANSLATE_NOOP("DBG", "\nFailed to read database file!"));
+        String error = stringformatinline(StringUtils::sprintf("{winerror@%x}", GetLastError()));
+        dprintf(QT_TRANSLATE_NOOP("DBG", "\nFailed to read database file !(GetLastError() = %s)\n"), error.c_str());
         return;
     }
+
+    // Deserialize JSON and validate
+    JSON root = json_loadb(dbMap.Data(), dbMap.Size(), 0, 0);
+
+    // Unmap the database file
+    dbMap.Unmap();
 
     // Restore the old, compressed file
     if(lzmaStatus != LZ4_INVALID_ARCHIVE && useCompression)
         LZ4_compress_fileW(databasePathW.c_str(), databasePathW.c_str());
-
-
-    // Deserialize JSON and validate
-    JSON root = json_loads(databaseText.c_str(), 0, 0);
 
     if(!root)
     {
@@ -198,7 +269,14 @@ void DbLoad(DbLoadSaveType loadType, const char* dbfile)
 
     if(loadType == DbLoadSaveType::DebugData || loadType == DbLoadSaveType::All)
     {
+        auto hashalgo = json_string_value(json_object_get(root, "hashAlgorithm"));
+        if(hashalgo && strcmp(hashalgo, "murmurhash") == 0) //Checking checksum of the debuggee.
+            dbhash = duint(json_hex_value(json_object_get(root, "hash")));
+        else
+            dbhash = 0;
+
         // Finally load all structures
+        AddressColorCacheLoad(root);
         CommentCacheLoad(root);
         LabelCacheLoad(root);
         BookmarkCacheLoad(root);
@@ -208,7 +286,8 @@ void DbLoad(DbLoadSaveType loadType, const char* dbfile)
         XrefCacheLoad(root);
         EncodeMapCacheLoad(root);
         TraceRecord.loadFromDb(root);
-        BpCacheLoad(root);
+        BpCacheLoad(root, migrateBreakpoints);
+        ModCacheLoad(root);
         WatchCacheLoad(root);
 
         // Load notes
@@ -251,24 +330,31 @@ void DbLoad(DbLoadSaveType loadType, const char* dbfile)
 void DbClose()
 {
     DbSave(DbLoadSaveType::All);
-    DbClear();
+    DbClear(true);
 }
 
-void DbClear()
+void DbClear(bool terminating)
 {
-    CommentClear();
-    LabelClear();
-    BookmarkClear();
-    FunctionClear();
-    ArgumentClear();
-    LoopClear();
-    XrefClear();
-    EncodeMapClear();
+    AddressColorClear(terminating);
+    CommentClear(terminating);
+    LabelClear(terminating);
+    BookmarkClear(terminating);
+    FunctionClear(terminating);
+    ArgumentClear(terminating);
+    LoopClear(terminating);
+    XrefClear(terminating);
+    EncodeMapClear(terminating);
     TraceRecord.clear();
-    BpClear();
-    WatchClear();
-    PatchClear();
+    BpClear(terminating);
+    ModCacheClear(terminating);
+    WatchClear(terminating);
     GuiSetDebuggeeNotes("");
+
+    if(terminating)
+    {
+        PatchClear();
+        dbhash = 0;
+    }
 }
 
 void DbSetPath(const char* Directory, const char* ModulePath)
@@ -287,7 +373,10 @@ void DbSetPath(const char* Directory, const char* ModulePath)
         if(!CreateDirectoryW(StringUtils::Utf8ToUtf16(Directory).c_str(), nullptr))
         {
             if(GetLastError() != ERROR_ALREADY_EXISTS)
-                dprintf(QT_TRANSLATE_NOOP("DBG", "Warning: Failed to create database folder '%s'. Path may be read only.\n"), Directory);
+            {
+                String error = stringformatinline(StringUtils::sprintf("{winerror@%x}", GetLastError()));
+                dprintf(QT_TRANSLATE_NOOP("DBG", "Warning: Failed to create database folder '%s'. GetLastError() = %s\n"), Directory, error.c_str());
+            }
         }
     }
 
@@ -324,7 +413,22 @@ void DbSetPath(const char* Directory, const char* ModulePath)
             }
         }
 
-        if(settingboolget("Engine", "SaveDatabaseInProgramDirectory"))
+        auto checkWritable = [](const char* fileDir)
+        {
+            auto testfile = StringUtils::Utf8ToUtf16(StringUtils::sprintf("%s\\%X.x64dbg", fileDir, GetTickCount()));
+            auto hFile = CreateFileW(testfile.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, 0, nullptr);
+            if(hFile == INVALID_HANDLE_VALUE)
+            {
+                String error = stringformatinline(StringUtils::sprintf("{winerror@%x}", GetLastError()));
+                dprintf(QT_TRANSLATE_NOOP("DBG", "Cannot write to the program directory (GetLastError() = %s), try running x64dbg as admin...\n"), error.c_str());
+                return false;
+            }
+            CloseHandle(hFile);
+            DeleteFileW(testfile.c_str());
+            return true;
+        };
+
+        if(settingboolget("Engine", "SaveDatabaseInProgramDirectory", false) && checkWritable(fileDir))
         {
             // Absolute path in the program directory
             sprintf_s(dbpath, "%s\\%s.%s", fileDir, dbName, dbType);
@@ -337,4 +441,27 @@ void DbSetPath(const char* Directory, const char* ModulePath)
 
         dprintf(QT_TRANSLATE_NOOP("DBG", "Database file: %s\n"), dbpath);
     }
+}
+
+/**
+\brief Warn the user if the hash in the database and the executable mismatch.
+*/
+bool DbCheckHash(duint currentHash)
+{
+    if(dbhash != 0 && currentHash != 0 && dbhash != currentHash)
+    {
+        dputs(QT_TRANSLATE_NOOP("DBG", "WARNING: The database has a checksum that is different from the module you are debugging. It is possible that your debuggee has been modified since last session. The content of this database may be incorrect."));
+        dbhash = currentHash;
+        return false;
+    }
+    else
+    {
+        dbhash = currentHash;
+        return true;
+    }
+}
+
+duint DbGetHash()
+{
+    return dbhash;
 }

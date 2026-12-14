@@ -37,12 +37,21 @@ void HistoryLineEdit::saveSettings(QString sectionPrefix)
 
 void HistoryLineEdit::addLineToHistory(QString parLine)
 {
-    mCmdHistory.prepend(parLine);
-
     if(mCmdHistory.size() > mCmdHistoryMaxSize)
         mCmdHistory.removeLast();
 
+    if(mCmdHistory.empty() || mCmdHistory.first() != parLine)
+        mCmdHistory.prepend(parLine);
+
     mCmdIndex = -1;
+}
+
+QString HistoryLineEdit::getLineFromHistory()
+{
+    if(mCmdHistory.empty())
+        return "";
+    else
+        return mCmdHistory.first();
 }
 
 QString HistoryLineEdit::addHistoryClear()
@@ -58,7 +67,7 @@ QString HistoryLineEdit::addHistoryClear()
 
 void HistoryLineEdit::keyPressEvent(QKeyEvent* event)
 {
-    int wKey = event->key();
+    int key = event->key();
 
     //This fixes a very annoying bug on some systems
     if(bSixPressed)
@@ -70,14 +79,14 @@ void HistoryLineEdit::keyPressEvent(QKeyEvent* event)
             return;
         }
     }
-    if(wKey == Qt::Key_6)
+    if(key == Qt::Key_6)
         bSixPressed = true;
 
-    if(wKey == Qt::Key_Up || wKey == Qt::Key_Down)
+    if(key == Qt::Key_Up || key == Qt::Key_Down)
     {
-        if(wKey == Qt::Key_Up)
+        if(key == Qt::Key_Up)
             mCmdIndex++;
-        else if(wKey == Qt::Key_Down)
+        else if(key == Qt::Key_Down)
             mCmdIndex--;
 
         mCmdIndex = mCmdIndex < -1 ? -1 : mCmdIndex;
@@ -92,6 +101,7 @@ void HistoryLineEdit::keyPressEvent(QKeyEvent* event)
         // NOTE: "Unlike textChanged(), this signal [textEdited()] is not emitted when
         // the text is changed programmatically, for example, by calling setText()."
         setText(newText);
+        emit textEdited(newText);
     }
 
     QLineEdit::keyPressEvent(event);

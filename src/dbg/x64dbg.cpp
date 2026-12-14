@@ -5,6 +5,7 @@
  */
 
 #include "_global.h"
+#include "args.h"
 #include "command.h"
 #include "variable.h"
 #include "debugger.h"
@@ -15,8 +16,10 @@
 #include "threading.h"
 #include "watch.h"
 #include "plugin_loader.h"
+#include "testing.h"
 #include "_dbgfunctions.h"
-#include <capstone_wrapper.h>
+#include "_exports.h"
+#include <zydis_wrapper.h>
 #include "_scriptapi_gui.h"
 #include "filehelper.h"
 #include "database.h"
@@ -24,9 +27,14 @@
 #include "datainst_helper.h"
 #include "exception.h"
 #include "expressionfunctions.h"
-#include "yara/yara.h"
+#include "formatfunctions.h"
+#include "stringformat.h"
+#include "dbghelp_safe.h"
+#include <shellapi.h>
+#include <shlwapi.h>
+#include <fstream>
 
-static MESSAGE_STACK* gMsgStack = 0;
+static MESSAGE_QUEUE* gMsgQueue = 0;
 static HANDLE hCommandLoopThread = 0;
 static bool bStopCommandLoopThread = false;
 static char alloctrace[MAX_PATH] = "";
@@ -45,6 +53,29 @@ static bool cbStrLen(int argc, char* argv[])
 static bool cbClearLog(int argc, char* argv[])
 {
     GuiLogClear();
+    return true;
+}
+
+static bool cbSaveLog(int argc, char* argv[])
+{
+    if(argc < 2)
+        GuiLogSave(nullptr);
+    else
+        GuiLogSave(argv[1]);
+    return true;
+}
+
+static bool cbRedirectLog(int argc, char* argv[])
+{
+    if(IsArgumentsLessThan(argc, 2))
+        return false;
+    GuiLogRedirect(argv[1]);
+    return true;
+}
+
+static bool cbStopRedirectLog(int argc, char* argv[])
+{
+    GuiLogRedirectStop();
     return true;
 }
 
@@ -81,6 +112,7 @@ static void registercommands()
     dbgcmdnew("add", cbInstrAdd, false);
     dbgcmdnew("sub", cbInstrSub, false);
     dbgcmdnew("mul", cbInstrMul, false);
+    dbgcmdnew("mulhi", cbInstrMulhi, false);
     dbgcmdnew("div", cbInstrDiv, false);
     dbgcmdnew("and", cbInstrAnd, false);
     dbgcmdnew("or", cbInstrOr, false);
@@ -90,94 +122,109 @@ static void registercommands()
     dbgcmdnew("bswap", cbInstrBswap, false);
     dbgcmdnew("rol", cbInstrRol, false);
     dbgcmdnew("ror", cbInstrRor, false);
-    dbgcmdnew("shl\1sal", cbInstrShl, false);
+    dbgcmdnew("shl,sal", cbInstrShl, false);
     dbgcmdnew("shr", cbInstrShr, false);
     dbgcmdnew("sar", cbInstrSar, false);
     dbgcmdnew("push", cbInstrPush, true);
     dbgcmdnew("pop", cbInstrPop, true);
+    dbgcmdnew("popcnt", cbInstrPopcnt, false);
+    dbgcmdnew("lzcnt", cbInstrLzcnt, false);
     dbgcmdnew("test", cbInstrTest, false);
     dbgcmdnew("cmp", cbInstrCmp, false);
-    dbgcmdnew("mov\1set", cbInstrMov, false); //mov a variable, arg1:dest,arg2:src
+    dbgcmdnew("mov,set", cbInstrMov, false); //mov a variable, arg1:dest,arg2:src
+
+    //general purpose (SSE/AVX/AVX-512)
+    dbgcmdnew("movdqu,movups,movupd", cbInstrMovdqu, true); //move from and to XMM register
+    dbgcmdnew("vmovups,vmovupd,vmovdqu", cbInstrVmovdqu, true); //move from and to YMM/ZMM register
+    if(detectAVX512())
+    {
+        dbgcmdnew("kmovq", cbInstrKmovq, true); //move qword from and to K0-K7 register
+        dbgcmdnew("kmovd", cbInstrKmovd, true); //move dword from and to K0-K7 register
+    }
 
     //debug control
-    dbgcmdnew("InitDebug\1init\1initdbg", cbDebugInit, false); //init debugger arg1:exefile,[arg2:commandline]
-    dbgcmdnew("StopDebug\1stop\1dbgstop", cbDebugStop, true); //stop debugger
-    dbgcmdnew("AttachDebugger\1attach", cbDebugAttach, false); //attach
-    dbgcmdnew("DetachDebugger\1detach", cbDebugDetach, true); //detach
-    dbgcmdnew("run\1go\1r\1g", cbDebugRun, true); //unlock WAITID_RUN
-    dbgcmdnew("erun\1egun\1er\1eg", cbDebugErun, true); //run + skip first chance exceptions
-    dbgcmdnew("serun\1sego", cbDebugSerun, true); //run + swallow exception
+    dbgcmdnew("InitDebug,init,initdbg", cbDebugInit, false); //init debugger arg1:exefile,[arg2:commandline]
+    dbgcmdnew("StopDebug,stop,dbgstop", cbDebugStop, true); //stop debugger
+    dbgcmdnew("AttachDebugger,attach", cbDebugAttach, false); //attach
+    dbgcmdnew("DetachDebugger,detach", cbDebugDetach, true); //detach
+    dbgcmdnew("run,go,r,g", cbDebugRun, true); //unlock WAITID_RUN
+    dbgcmdnew("erun,egun,er,eg", cbDebugErun, true); //run + skip first chance exceptions
+    dbgcmdnew("serun,sego", cbDebugSerun, true); //run + swallow exception
     dbgcmdnew("pause", cbDebugPause, false); //pause debugger
-    dbgcmdnew("DebugContinue\1con", cbDebugContinue, true); //set continue status
-    dbgcmdnew("StepInto\1sti", cbDebugStepInto, true); //StepInto
-    dbgcmdnew("eStepInto\1esti", cbDebugeStepInto, true); //StepInto + skip first chance exceptions
-    dbgcmdnew("seStepInto\1sesti", cbDebugseStepInto, true); //StepInto + swallow exception
-    dbgcmdnew("StepOver\1step\1sto\1st", cbDebugStepOver, true); //StepOver
-    dbgcmdnew("eStepOver\1estep\1esto\1est", cbDebugeStepOver, true); //StepOver + skip first chance exceptions
-    dbgcmdnew("seStepOver\1sestep\1sesto\1sest", cbDebugseStepOver, true); //StepOver + swallow exception
-    dbgcmdnew("SingleStep\1sstep\1sst", cbDebugSingleStep, true); //SingleStep arg1:count
-    dbgcmdnew("eSingleStep\1esstep\1esst", cbDebugeSingleStep, true); //SingleStep arg1:count + skip first chance exceptions
-    dbgcmdnew("StepOut\1rtr", cbDebugStepOut, true); //StepOut
-    dbgcmdnew("eStepOut\1ertr", cbDebugeStepOut, true); //rtr + skip first chance exceptions
+    dbgcmdnew("DebugContinue,con", cbDebugContinue, true); //set continue status
+    dbgcmdnew("StepInto,sti,SingleStep,sstep,sst", cbDebugStepInto, true); //StepInto
+    dbgcmdnew("eStepInto,esti", cbDebugeStepInto, true); //StepInto + skip first chance exceptions
+    dbgcmdnew("seStepInto,sesti,eSingleStep,esstep,esst", cbDebugseStepInto, true); //StepInto + swallow exception
+    dbgcmdnew("StepOver,step,sto,st", cbDebugStepOver, true); //StepOver
+    dbgcmdnew("eStepOver,estep,esto,est", cbDebugeStepOver, true); //StepOver + skip first chance exceptions
+    dbgcmdnew("seStepOver,sestep,sesto,sest", cbDebugseStepOver, true); //StepOver + swallow exception
+    dbgcmdnew("StepOut,rtr", cbDebugStepOut, true); //StepOut
+    dbgcmdnew("eStepOut,ertr", cbDebugeStepOut, true); //rtr + skip first chance exceptions
     dbgcmdnew("skip", cbDebugSkip, true); //skip one instruction
     dbgcmdnew("InstrUndo", cbInstrInstrUndo, true); //Instruction undo
+    dbgcmdnew("StepUser,StepUserInto", cbDebugStepUserInto, true); // step into until reaching user code
+    dbgcmdnew("StepSystem,StepUserInto", cbDebugStepSystemInto, true); // step into until reaching system code
 
     //breakpoint control
-    dbgcmdnew("SetBPX\1bp\1bpx", cbDebugSetBPX, true); //breakpoint
-    dbgcmdnew("DeleteBPX\1bpc\1bc", cbDebugDeleteBPX, true); //breakpoint delete
-    dbgcmdnew("EnableBPX\1bpe\1be", cbDebugEnableBPX, true); //breakpoint enable
-    dbgcmdnew("DisableBPX\1bpd\1bd", cbDebugDisableBPX, true); //breakpoint disable
-    dbgcmdnew("SetHardwareBreakpoint\1bph\1bphws", cbDebugSetHardwareBreakpoint, true); //hardware breakpoint
-    dbgcmdnew("DeleteHardwareBreakpoint\1bphc\1bphwc", cbDebugDeleteHardwareBreakpoint, true); //delete hardware breakpoint
-    dbgcmdnew("EnableHardwareBreakpoint\1bphe\1bphwe", cbDebugEnableHardwareBreakpoint, true); //enable hardware breakpoint
-    dbgcmdnew("DisableHardwareBreakpoint\1bphd\1bphwd", cbDebugDisableHardwareBreakpoint, true); //disable hardware breakpoint
-    dbgcmdnew("SetMemoryBPX\1membp\1bpm", cbDebugSetMemoryBpx, true); //SetMemoryBPX
-    dbgcmdnew("DeleteMemoryBPX\1membpc\1bpmc", cbDebugDeleteMemoryBreakpoint, true); //delete memory breakpoint
-    dbgcmdnew("EnableMemoryBreakpoint\1membpe\1bpme", cbDebugEnableMemoryBreakpoint, true); //enable memory breakpoint
-    dbgcmdnew("DisableMemoryBreakpoint\1membpd\1bpmd", cbDebugDisableMemoryBreakpoint, true); //enable memory breakpoint
-    dbgcmdnew("LibrarianSetBreakpoint\1bpdll", cbDebugBpDll, true); //set dll breakpoint
-    dbgcmdnew("LibrarianRemoveBreakpoint\1bcdll", cbDebugBcDll, true); //remove dll breakpoint
-    dbgcmdnew("LibrarianEnableBreakpoint\1bpedll", cbDebugBpDllEnable, true); //enable dll breakpoint
-    dbgcmdnew("LibrarianDisableBreakpoint\1bpddll", cbDebugBpDllDisable, true); //disable dll breakpoint
+    dbgcmdnew("SetBPX,bp,bpx", cbDebugSetBPX, true); //breakpoint
+    dbgcmdnew("DeleteBPX,bpc,bc", cbDebugDeleteBPX, true); //breakpoint delete
+    dbgcmdnew("EnableBPX,bpe,be", cbDebugEnableBPX, true); //breakpoint enable
+    dbgcmdnew("DisableBPX,bpd,bd", cbDebugDisableBPX, true); //breakpoint disable
+    dbgcmdnew("SetHardwareBreakpoint,bph,bphws", cbDebugSetHardwareBreakpoint, true); //hardware breakpoint
+    dbgcmdnew("DeleteHardwareBreakpoint,bphc,bphwc", cbDebugDeleteHardwareBreakpoint, true); //delete hardware breakpoint
+    dbgcmdnew("EnableHardwareBreakpoint,bphe,bphwe", cbDebugEnableHardwareBreakpoint, true); //enable hardware breakpoint
+    dbgcmdnew("DisableHardwareBreakpoint,bphd,bphwd", cbDebugDisableHardwareBreakpoint, true); //disable hardware breakpoint
+    dbgcmdnew("SetMemoryBPX,membp,bpm", cbDebugSetMemoryBpx, true); //SetMemoryBPX
+    dbgcmdnew("SetMemoryRangeBPX,memrangebp,bpmrange", cbDebugSetMemoryRangeBpx, true); // SetMemoryRangeBpx
+    dbgcmdnew("DeleteMemoryBPX,membpc,bpmc", cbDebugDeleteMemoryBreakpoint, true); //delete memory breakpoint
+    dbgcmdnew("EnableMemoryBreakpoint,membpe,bpme", cbDebugEnableMemoryBreakpoint, true); //enable memory breakpoint
+    dbgcmdnew("DisableMemoryBreakpoint,membpd,bpmd", cbDebugDisableMemoryBreakpoint, true); //enable memory breakpoint
+    dbgcmdnew("LibrarianSetBreakpoint,bpdll", cbDebugBpDll, true); //set dll breakpoint
+    dbgcmdnew("LibrarianRemoveBreakpoint,bcdll", cbDebugBcDll, true); //remove dll breakpoint
+    dbgcmdnew("LibrarianEnableBreakpoint,bpedll", cbDebugBpDllEnable, true); //enable dll breakpoint
+    dbgcmdnew("LibrarianDisableBreakpoint,bpddll", cbDebugBpDllDisable, true); //disable dll breakpoint
     dbgcmdnew("SetExceptionBPX", cbDebugSetExceptionBPX, true); //set exception breakpoint
     dbgcmdnew("DeleteExceptionBPX", cbDebugDeleteExceptionBPX, true); //delete exception breakpoint
     dbgcmdnew("EnableExceptionBPX", cbDebugEnableExceptionBPX, true); //enable exception breakpoint
     dbgcmdnew("DisableExceptionBPX", cbDebugDisableExceptionBPX, true); //disable exception breakpoint
     dbgcmdnew("bpgoto", cbDebugSetBPGoto, true);
     dbgcmdnew("bplist", cbDebugBplist, true); //breakpoint list
-    dbgcmdnew("SetBPXOptions\1bptype", cbDebugSetBPXOptions, false); //breakpoint type
+    dbgcmdnew("SetBPXOptions,bptype", cbDebugSetBPXOptions, false); //breakpoint type
 
     //conditional breakpoint control
-    dbgcmdnew("SetBreakpointName\1bpname", cbDebugSetBPXName, true); //set breakpoint name
-    dbgcmdnew("SetBreakpointCondition\1bpcond\1bpcnd", cbDebugSetBPXCondition, true); //set breakpoint breakCondition
-    dbgcmdnew("SetBreakpointLog\1bplog\1bpl", cbDebugSetBPXLog, true); //set breakpoint logText
-    dbgcmdnew("SetBreakpointLogCondition\1bplogcondition", cbDebugSetBPXLogCondition, true); //set breakpoint logCondition
-    dbgcmdnew("SetBreakpointCommand", cbDebugSetBPXCommand, true); //set breakpoint command on hit
-    dbgcmdnew("SetBreakpointCommandCondition", cbDebugSetBPXCommandCondition, true); //set breakpoint commandCondition
+    dbgcmdnew("SetBreakpointName,bpname", cbDebugSetBPXName, true); //set breakpoint name
+    dbgcmdnew("SetBreakpointCondition,bpcond,bpcnd", cbDebugSetBPXCondition, true); //set breakpoint breakCondition
+    dbgcmdnew("SetBreakpointLog,bplog,bpl", cbDebugSetBPXLog, true); //set breakpoint logText
+    dbgcmdnew("SetBreakpointLogCondition,bplogcondition", cbDebugSetBPXLogCondition, true); //set breakpoint logCondition
+    dbgcmdnew("SetBreakpointCommand,bpcommand", cbDebugSetBPXCommand, true); //set breakpoint command on hit
+    dbgcmdnew("SetBreakpointCommandCondition,bpcommandcond", cbDebugSetBPXCommandCondition, true); //set breakpoint commandCondition
+    dbgcmdnew("SetBreakpointLogFile", cbDebugSetBPXLogFile, true); //set breakpoint logFile
     dbgcmdnew("SetBreakpointFastResume", cbDebugSetBPXFastResume, true); //set breakpoint fast resume
     dbgcmdnew("SetBreakpointSingleshoot", cbDebugSetBPXSingleshoot, true); //set breakpoint singleshoot
     dbgcmdnew("SetBreakpointSilent", cbDebugSetBPXSilent, true); //set breakpoint fast resume
     dbgcmdnew("GetBreakpointHitCount", cbDebugGetBPXHitCount, true); //get breakpoint hit count
     dbgcmdnew("ResetBreakpointHitCount", cbDebugResetBPXHitCount, true); //reset breakpoint hit count
 
-    dbgcmdnew("SetHardwareBreakpointName\1bphwname", cbDebugSetBPXHardwareName, true); //set breakpoint name
-    dbgcmdnew("SetHardwareBreakpointCondition\1bphwcond", cbDebugSetBPXHardwareCondition, true); //set breakpoint breakCondition
-    dbgcmdnew("SetHardwareBreakpointLog\1bphwlog", cbDebugSetBPXHardwareLog, true); //set breakpoint logText
-    dbgcmdnew("SetHardwareBreakpointLogCondition\1bphwlogcondition", cbDebugSetBPXHardwareLogCondition, true); //set breakpoint logText
+    dbgcmdnew("SetHardwareBreakpointName,bphwname", cbDebugSetBPXHardwareName, true); //set breakpoint name
+    dbgcmdnew("SetHardwareBreakpointCondition,bphwcond", cbDebugSetBPXHardwareCondition, true); //set breakpoint breakCondition
+    dbgcmdnew("SetHardwareBreakpointLog,bphwlog", cbDebugSetBPXHardwareLog, true); //set breakpoint logText
+    dbgcmdnew("SetHardwareBreakpointLogCondition,bphwlogcondition", cbDebugSetBPXHardwareLogCondition, true); //set breakpoint logText
     dbgcmdnew("SetHardwareBreakpointCommand", cbDebugSetBPXHardwareCommand, true); //set breakpoint command on hit
     dbgcmdnew("SetHardwareBreakpointCommandCondition", cbDebugSetBPXHardwareCommandCondition, true); //set breakpoint commandCondition
+    dbgcmdnew("SetHardwareBreakpointLogFile", cbDebugSetBPXHardwareLogFile, true); //set breakpoint logFile
     dbgcmdnew("SetHardwareBreakpointFastResume", cbDebugSetBPXHardwareFastResume, true); //set breakpoint fast resume
     dbgcmdnew("SetHardwareBreakpointSingleshoot", cbDebugSetBPXHardwareSingleshoot, true); //set breakpoint singleshoot
     dbgcmdnew("SetHardwareBreakpointSilent", cbDebugSetBPXHardwareSilent, true); //set breakpoint fast resume
     dbgcmdnew("GetHardwareBreakpointHitCount", cbDebugGetBPXHardwareHitCount, true); //get breakpoint hit count
     dbgcmdnew("ResetHardwareBreakpointHitCount", cbDebugResetBPXHardwareHitCount, true); //reset breakpoint hit count
 
-    dbgcmdnew("SetMemoryBreakpointName\1bpmname", cbDebugSetBPXMemoryName, true); //set breakpoint name
-    dbgcmdnew("SetMemoryBreakpointCondition\1bpmcond", cbDebugSetBPXMemoryCondition, true); //set breakpoint breakCondition
-    dbgcmdnew("SetMemoryBreakpointLog\1bpmlog", cbDebugSetBPXMemoryLog, true); //set breakpoint log
-    dbgcmdnew("SetMemoryBreakpointLogCondition\1bpmlogcondition", cbDebugSetBPXMemoryLogCondition, true); //set breakpoint logCondition
+    dbgcmdnew("SetMemoryBreakpointName,bpmname", cbDebugSetBPXMemoryName, true); //set breakpoint name
+    dbgcmdnew("SetMemoryBreakpointCondition,bpmcond", cbDebugSetBPXMemoryCondition, true); //set breakpoint breakCondition
+    dbgcmdnew("SetMemoryBreakpointLog,bpmlog", cbDebugSetBPXMemoryLog, true); //set breakpoint log
+    dbgcmdnew("SetMemoryBreakpointLogCondition,bpmlogcondition", cbDebugSetBPXMemoryLogCondition, true); //set breakpoint logCondition
     dbgcmdnew("SetMemoryBreakpointCommand", cbDebugSetBPXMemoryCommand, true); //set breakpoint command on hit
     dbgcmdnew("SetMemoryBreakpointCommandCondition", cbDebugSetBPXMemoryCommandCondition, true); //set breakpoint commandCondition
+    dbgcmdnew("SetMemoryBreakpointLogFile", cbDebugSetBPXMemoryLogFile, true); //set breakpoint logFile
     dbgcmdnew("SetMemoryBreakpointFastResume", cbDebugSetBPXMemoryFastResume, true); //set breakpoint fast resume
     dbgcmdnew("SetMemoryBreakpointSingleshoot", cbDebugSetBPXMemorySingleshoot, true); //set breakpoint singleshoot
     dbgcmdnew("SetMemoryBreakpointSilent", cbDebugSetBPXMemorySilent, true); //set breakpoint fast resume
@@ -190,6 +237,7 @@ static void registercommands()
     dbgcmdnew("SetLibrarianBreakpointLogCondition", cbDebugSetBPXDLLLogCondition, true); //set breakpoint logCondition
     dbgcmdnew("SetLibrarianBreakpointCommand", cbDebugSetBPXDLLCommand, true); //set breakpoint command on hit
     dbgcmdnew("SetLibrarianBreakpointCommandCondition", cbDebugSetBPXDLLCommandCondition, true); //set breakpoint commandCondition
+    dbgcmdnew("SetLibrarianBreakpointLogFile", cbDebugSetBPXDLLLogFile, true); //set breakpoint logFile
     dbgcmdnew("SetLibrarianBreakpointFastResume", cbDebugSetBPXDLLFastResume, true); //set breakpoint fast resume
     dbgcmdnew("SetLibrarianBreakpointSingleshoot", cbDebugSetBPXDLLSingleshoot, true); //set breakpoint singleshoot
     dbgcmdnew("SetLibrarianBreakpointSilent", cbDebugSetBPXDLLSilent, true); //set breakpoint fast resume
@@ -202,6 +250,7 @@ static void registercommands()
     dbgcmdnew("SetExceptionBreakpointLogCondition", cbDebugSetBPXExceptionLogCondition, true); //set breakpoint logCondition
     dbgcmdnew("SetExceptionBreakpointCommand", cbDebugSetBPXExceptionCommand, true); //set breakpoint command on hit
     dbgcmdnew("SetExceptionBreakpointCommandCondition", cbDebugSetBPXExceptionCommandCondition, true); //set breakpoint commandCondition
+    dbgcmdnew("SetExceptionBreakpointLogFile", cbDebugSetBPXExceptionLogFile, true); //set breakpoint logFile
     dbgcmdnew("SetExceptionBreakpointFastResume", cbDebugSetBPXExceptionFastResume, true); //set breakpoint fast resume
     dbgcmdnew("SetExceptionBreakpointSingleshoot", cbDebugSetBPXExceptionSingleshoot, true); //set breakpoint singleshoot
     dbgcmdnew("SetExceptionBreakpointSilent", cbDebugSetBPXExceptionSilent, true); //set breakpoint fast resume
@@ -209,42 +258,49 @@ static void registercommands()
     dbgcmdnew("ResetExceptionBreakpointHitCount", cbDebugResetBPXExceptionHitCount, true); //reset breakpoint hit count
 
     //tracing
-    dbgcmdnew("TraceIntoConditional\1ticnd", cbDebugTraceIntoConditional, true); //Trace into conditional
-    dbgcmdnew("TraceOverConditional\1tocnd", cbDebugTraceOverConditional, true); //Trace over conditional
-    dbgcmdnew("TraceIntoBeyondTraceRecord\1tibt", cbDebugTraceIntoBeyondTraceRecord, true); //Trace into beyond trace record
-    dbgcmdnew("TraceOverBeyondTraceRecord\1tobt", cbDebugTraceOverBeyondTraceRecord, true); //Trace over beyond trace record
-    dbgcmdnew("TraceIntoIntoTraceRecord\1tiit", cbDebugTraceIntoIntoTraceRecord, true); //Trace into into trace record
-    dbgcmdnew("TraceOverIntoTraceRecord\1toit", cbDebugTraceOverIntoTraceRecord, true); //Trace over into trace record
+    dbgcmdnew("TraceIntoConditional,ticnd", cbDebugTraceIntoConditional, true); //Trace into conditional
+    dbgcmdnew("TraceOverConditional,tocnd", cbDebugTraceOverConditional, true); //Trace over conditional
+    dbgcmdnew("TraceIntoBeyondTraceCoverage,TraceIntoBeyondTraceRecord,tibt", cbDebugTraceIntoBeyondTraceRecord, true); //Trace into beyond trace record
+    dbgcmdnew("TraceOverBeyondTraceCoverage,TraceOverBeyondTraceRecord,tobt", cbDebugTraceOverBeyondTraceRecord, true); //Trace over beyond trace record
+    dbgcmdnew("TraceIntoIntoTraceCoverage,TraceIntoIntoTraceRecord,tiit", cbDebugTraceIntoIntoTraceRecord, true); //Trace into into trace record
+    dbgcmdnew("TraceOverIntoTraceCoverage,TraceOverIntoTraceRecord,toit", cbDebugTraceOverIntoTraceRecord, true); //Trace over into trace record
     dbgcmdnew("RunToParty", cbDebugRunToParty, true); //Run to code in a party
-    dbgcmdnew("RunToUserCode\1rtu", cbDebugRunToUserCode, true); //Run to user code
-    dbgcmdnew("TraceSetLog\1SetTraceLog", cbDebugTraceSetLog, true); //Set trace log text + condition
-    dbgcmdnew("TraceSetCommand\1SetTraceCommand", cbDebugTraceSetCommand, true); //Set trace command text + condition
-    dbgcmdnew("TraceSetSwitchCondition\1SetTraceSwitchCondition", cbDebugTraceSetSwitchCondition, true); //Set trace switch condition
+    dbgcmdnew("RunToUserCode,rtu", cbDebugRunToUserCode, true); //Run to user code
+    dbgcmdnew("TraceSetLog,SetTraceLog", cbDebugTraceSetLog, true); //Set trace log text + condition
+    dbgcmdnew("TraceSetCommand,SetTraceCommand", cbDebugTraceSetCommand, true); //Set trace command text + condition
+    dbgcmdnew("TraceSetLogFile,SetTraceLogFile", cbDebugTraceSetLogFile, true); //Set trace log file
+    dbgcmdnew("TraceSetStepFilter,SetTraceStepFilter", cbDebugTraceSetStepFilter, true); //Set trace step filter (none/user/system)
+    dbgcmdnew("StartTraceRecording,StartRunTrace,opentrace", cbDebugStartTraceRecording, true); //start run trace (Ollyscript command "opentrace" "opens run trace window")
+    dbgcmdnew("StopTraceRecording,StopRunTrace,tc", cbDebugStopTraceRecording, true); //stop run trace (and Ollyscript command)
 
     //thread control
-    dbgcmdnew("createthread\1threadcreate\1newthread\1threadnew", cbDebugCreatethread, true); //create thread
-    dbgcmdnew("switchthread\1threadswitch", cbDebugSwitchthread, true); //switch thread
-    dbgcmdnew("suspendthread\1threadsuspend", cbDebugSuspendthread, true); //suspend thread
-    dbgcmdnew("resumethread\1threadresume", cbDebugResumethread, true); //resume thread
-    dbgcmdnew("killthread\1threadkill", cbDebugKillthread, true); //kill thread
-    dbgcmdnew("suspendallthreads\1threadsuspendall", cbDebugSuspendAllThreads, true); //suspend all threads
-    dbgcmdnew("resumeallthreads\1threadresumeall", cbDebugResumeAllThreads, true); //resume all threads
-    dbgcmdnew("setthreadpriority\1setprioritythread\1threadsetpriority", cbDebugSetPriority, true); //set thread priority
-    dbgcmdnew("threadsetname\1setthreadname", cbDebugSetthreadname, true); //set thread name
+    dbgcmdnew("createthread,threadcreate,newthread,threadnew", cbDebugCreatethread, true); //create thread
+    dbgcmdnew("switchthread,threadswitch", cbDebugSwitchthread, true); //switch thread
+    dbgcmdnew("suspendthread,threadsuspend", cbDebugSuspendthread, true); //suspend thread
+    dbgcmdnew("resumethread,threadresume", cbDebugResumethread, true); //resume thread
+    dbgcmdnew("killthread,threadkill", cbDebugKillthread, true); //kill thread
+    dbgcmdnew("suspendallthreads,threadsuspendall", cbDebugSuspendAllThreads, true); //suspend all threads
+    dbgcmdnew("resumeallthreads,threadresumeall", cbDebugResumeAllThreads, true); //resume all threads
+    dbgcmdnew("setthreadpriority,setprioritythread,threadsetpriority", cbDebugSetPriority, true); //set thread priority
+    dbgcmdnew("threadsetname,setthreadname", cbDebugSetthreadname, true); //set thread name
 
     //memory operations
     dbgcmdnew("alloc", cbDebugAlloc, true); //allocate memory
     dbgcmdnew("free", cbDebugFree, true); //free memory
-    dbgcmdnew("Fill\1memset", cbDebugMemset, true); //memset
-    dbgcmdnew("getpagerights\1getrightspage", cbDebugGetPageRights, true);
-    dbgcmdnew("setpagerights\1setrightspage", cbDebugSetPageRights, true);
+    dbgcmdnew("Fill,memset", cbDebugMemset, true); //memset
+    dbgcmdnew("memcpy", cbDebugMemcpy, true); //memcpy
+    dbgcmdnew("getpagerights,getrightspage", cbDebugGetPageRights, true);
+    dbgcmdnew("setpagerights,setrightspage", cbDebugSetPageRights, true);
     dbgcmdnew("savedata", cbInstrSavedata, true); //save data to disk
+    dbgcmdnew("minidump", cbInstrMinidump, true); //create a minidump
 
     //operating system control
     dbgcmdnew("GetPrivilegeState", cbGetPrivilegeState, true); //get priv state
     dbgcmdnew("EnablePrivilege", cbEnablePrivilege, true); //enable priv
     dbgcmdnew("DisablePrivilege", cbDisablePrivilege, true); //disable priv
-    dbgcmdnew("handleclose\1closehandle", cbHandleClose, true); //close remote handle
+    dbgcmdnew("handleclose,closehandle", cbHandleClose, true); //close remote handle
+    dbgcmdnew("EnableWindow", cbEnableWindow, true); //enable remote window
+    dbgcmdnew("DisableWindow", cbDisableWindow, true); //disable remote window
 
     //watch control
     dbgcmdnew("AddWatch", cbAddWatch, true); // add watch
@@ -252,49 +308,55 @@ static void registercommands()
     dbgcmdnew("SetWatchdog", cbSetWatchdog, true); // Setup watchdog
     dbgcmdnew("SetWatchExpression", cbSetWatchExpression, true); // Set watch expression
     dbgcmdnew("SetWatchName", cbSetWatchName, true); // Set watch name
+    dbgcmdnew("SetWatchType", cbSetWatchType, true); // Set watch type
     dbgcmdnew("CheckWatchdog", cbCheckWatchdog, true); // Watchdog
 
+
     //variables
-    dbgcmdnew("varnew\1var", cbInstrVar, false); //make a variable arg1:name,[arg2:value]
+    dbgcmdnew("varnew,var", cbInstrVar, false); //make a variable arg1:name,[arg2:value]
     dbgcmdnew("vardel", cbInstrVarDel, false); //delete a variable, arg1:variable name
     dbgcmdnew("varlist", cbInstrVarList, false); //list variables[arg1:type filter]
 
     //searching
     dbgcmdnew("find", cbInstrFind, true); //find a pattern
     dbgcmdnew("findall", cbInstrFindAll, true); //find all patterns
-    dbgcmdnew("findallmem\1findmemall", cbInstrFindAllMem, true); //memory map pattern find
-    dbgcmdnew("findasm\1asmfind", cbInstrFindAsm, true); //find instruction
-    dbgcmdnew("reffind\1findref\1ref", cbInstrRefFind, true); //find references to a value
-    dbgcmdnew("reffindrange\1findrefrange\1refrange", cbInstrRefFindRange, true);
-    dbgcmdnew("refstr\1strref", cbInstrRefStr, true); //find string references
+    dbgcmdnew("findallmem,findmemall", cbInstrFindAllMem, true); //memory map pattern find
+    dbgcmdnew("findasm,asmfind", cbInstrFindAsm, true); //find instruction
+    dbgcmdnew("reffind,findref,ref", cbInstrRefFind, true); //find references to a value
+    dbgcmdnew("reffindrange,findrefrange,refrange", cbInstrRefFindRange, true);
+    dbgcmdnew("refstr,strref", cbInstrRefStr, true); //find string references
+    dbgcmdnew("reffunctionpointer", cbInstrRefFuncionPointer, true); //find function pointers
     dbgcmdnew("modcallfind", cbInstrModCallFind, true); //find intermodular calls
-    dbgcmdnew("yara", cbInstrYara, true); //yara test command
-    dbgcmdnew("yaramod", cbInstrYaramod, true); //yara rule on module
-    dbgcmdnew("setmaxfindresult\1findsetmaxresult", cbInstrSetMaxFindResult, false); //set the maximum number of occurences found
-    dbgcmdnew("guidfind\1findguid", cbInstrGUIDFind, true); //find GUID references TODO: undocumented
+    dbgcmdnew("setmaxfindresult,findsetmaxresult", cbInstrSetMaxFindResult, false); //set the maximum number of occurences found
+    dbgcmdnew("guidfind,findguid", cbInstrGUIDFind, true); //find GUID references TODO: undocumented
 
     //user database
-    dbgcmdnew("dbsave\1savedb", cbInstrDbsave, true); //save program database
-    dbgcmdnew("dbload\1loaddb", cbInstrDbload, true); //load program database
-    dbgcmdnew("dbclear\1cleardb", cbInstrDbclear, true); //clear program database
+    dbgcmdnew("dbsave,savedb", cbInstrDbsave, true); //save program database
+    dbgcmdnew("dbload,loaddb", cbInstrDbload, true); //load program database
+    dbgcmdnew("dbclear,cleardb", cbInstrDbclear, true); //clear program database
 
-    dbgcmdnew("commentset\1cmt\1cmtset", cbInstrCommentSet, true); //set/edit comment
-    dbgcmdnew("commentdel\1cmtc\1cmtdel", cbInstrCommentDel, true); //delete comment
+    dbgcmdnew("commentset,cmt,cmtset", cbInstrCommentSet, true); //set/edit comment
+    dbgcmdnew("commentdel,cmtc,cmtdel", cbInstrCommentDel, true); //delete comment
     dbgcmdnew("commentlist", cbInstrCommentList, true); //list comments
     dbgcmdnew("commentclear", cbInstrCommentClear, true); //clear comments
 
-    dbgcmdnew("labelset\1lbl\1lblset", cbInstrLabelSet, true); //set/edit label
-    dbgcmdnew("labeldel\1lblc\1lbldel", cbInstrLabelDel, true); //delete label
+    dbgcmdnew("labelset,lbl,lblset", cbInstrLabelSet, true); //set/edit label
+    dbgcmdnew("labeldel,lblc,lbldel", cbInstrLabelDel, true); //delete label
     dbgcmdnew("labellist", cbInstrLabelList, true); //list labels
     dbgcmdnew("labelclear", cbInstrLabelClear, true); //clear labels
 
-    dbgcmdnew("bookmarkset\1bookmark", cbInstrBookmarkSet, true); //set bookmark
-    dbgcmdnew("bookmarkdel\1bookmarkc", cbInstrBookmarkDel, true); //delete bookmark
+    dbgcmdnew("bookmarkset,bookmark", cbInstrBookmarkSet, true); //set bookmark
+    dbgcmdnew("bookmarkdel,bookmarkc", cbInstrBookmarkDel, true); //delete bookmark
     dbgcmdnew("bookmarklist", cbInstrBookmarkList, true); //list bookmarks
     dbgcmdnew("bookmarkclear", cbInstrBookmarkClear, true); //clear bookmarks
 
-    dbgcmdnew("functionadd\1func", cbInstrFunctionAdd, true); //function
-    dbgcmdnew("functiondel\1funcc", cbInstrFunctionDel, true); //function
+    dbgcmdnew("addresscolor", cbDebugAddressColorSet, true); //address color
+    dbgcmdnew("addresscolorrange", cbDebugAddressColorSetRange, true); //address color range
+    dbgcmdnew("addresscolordel,addresscolordelrange", cbDebugAddressColorDelete, true); //delete address color
+    dbgcmdnew("addresscolorclear", cbDebugAddressColorClear, true); //clear all address colors
+
+    dbgcmdnew("functionadd,func", cbInstrFunctionAdd, true); //function
+    dbgcmdnew("functiondel,funcc", cbInstrFunctionDel, true); //function
     dbgcmdnew("functionlist", cbInstrFunctionList, true); //list functions
     dbgcmdnew("functionclear", cbInstrFunctionClear, false); //delete all functions
 
@@ -309,40 +371,42 @@ static void registercommands()
     dbgcmdnew("loopclear", cbInstrLoopClear, true); //clear loops TODO: undocumented
 
     //analysis
-    dbgcmdnew("analyse\1analyze\1anal", cbInstrAnalyse, true); //secret analysis command
-    dbgcmdnew("exanal\1exanalyse\1exanalyze", cbInstrExanalyse, true); //exception directory analysis
-    dbgcmdnew("cfanal\1cfanalyse\1cfanalyze", cbInstrCfanalyse, true); //control flow analysis
-    dbgcmdnew("analyse_nukem\1analyze_nukem\1anal_nukem", cbInstrAnalyseNukem, true); //secret analysis command #2
-    dbgcmdnew("analxrefs\1analx", cbInstrAnalxrefs, true); //analyze xrefs
-    dbgcmdnew("analrecur\1analr", cbInstrAnalrecur, true); //analyze a single function
+    dbgcmdnew("analyse,analyze,anal", cbInstrAnalyse, true); //secret analysis command
+    dbgcmdnew("exanal,exanalyse,exanalyze", cbInstrExanalyse, true); //exception directory analysis
+    dbgcmdnew("cfanal,cfanalyse,cfanalyze", cbInstrCfanalyse, true); //control flow analysis
+    dbgcmdnew("analyse_nukem,analyze_nukem,anal_nukem", cbInstrAnalyseNukem, true); //secret analysis command #2
+    dbgcmdnew("analxrefs,analx", cbInstrAnalxrefs, true); //analyze xrefs
+    dbgcmdnew("analrecur,analr", cbInstrAnalrecur, true); //analyze a single function
     dbgcmdnew("analadv", cbInstrAnalyseadv, true); //analyze xref,function and data
     dbgcmdnew("traceexecute", cbInstrTraceexecute, true); //execute trace record on address TODO: undocumented
 
     dbgcmdnew("virtualmod", cbInstrVirtualmod, true); //virtual module
-    dbgcmdnew("symdownload\1downloadsym", cbDebugDownloadSymbol, true); //download symbols
-    dbgcmdnew("imageinfo\1modimageinfo", cbInstrImageinfo, true); //print module image information
-    dbgcmdnew("GetRelocSize\1grs", cbInstrGetRelocSize, true); //get relocation table size
+    dbgcmdnew("symdownload,downloadsym", cbDebugDownloadSymbol, true); //download symbols
+    dbgcmdnew("symload,loadsym", cbDebugLoadSymbol, true); //load symbols
+    dbgcmdnew("symunload,unloadsym", cbDebugUnloadSymbol, true); //unload symbols
+    dbgcmdnew("imageinfo,modimageinfo", cbInstrImageinfo, true); //print module image information
+    dbgcmdnew("GetRelocSize,grs", cbInstrGetRelocSize, true); //get relocation table size
     dbgcmdnew("exhandlers", cbInstrExhandlers, true); //enumerate exception handlers
     dbgcmdnew("exinfo", cbInstrExinfo, true); //dump last exception information
 
     //types
     dbgcmdnew("DataUnknown", cbInstrDataUnknown, true); //mark as Unknown
-    dbgcmdnew("DataByte\1db", cbInstrDataByte, true); //mark as Byte
-    dbgcmdnew("DataWord\1dw", cbInstrDataWord, true); //mark as Word
-    dbgcmdnew("DataDword\1dd", cbInstrDataDword, true); //mark as Dword
+    dbgcmdnew("DataByte,db", cbInstrDataByte, true); //mark as Byte
+    dbgcmdnew("DataWord,dw", cbInstrDataWord, true); //mark as Word
+    dbgcmdnew("DataDword,dd", cbInstrDataDword, true); //mark as Dword
     dbgcmdnew("DataFword", cbInstrDataFword, true); //mark as Fword
-    dbgcmdnew("DataQword\1dq", cbInstrDataQword, true); //mark as Qword
+    dbgcmdnew("DataQword,dq", cbInstrDataQword, true); //mark as Qword
     dbgcmdnew("DataTbyte", cbInstrDataTbyte, true); //mark as Tbyte
     dbgcmdnew("DataOword", cbInstrDataOword, true); //mark as Oword
     dbgcmdnew("DataMmword", cbInstrDataMmword, true); //mark as Mmword
     dbgcmdnew("DataXmmword", cbInstrDataXmmword, true); //mark as Xmmword
     dbgcmdnew("DataYmmword", cbInstrDataYmmword, true); //mark as Ymmword
-    dbgcmdnew("DataFloat\1DataReal4\1df", cbInstrDataFloat, true); //mark as Float
-    dbgcmdnew("DataDouble\1DataReal8", cbInstrDataDouble, true); //mark as Double
-    dbgcmdnew("DataLongdouble\1DataReal10", cbInstrDataLongdouble, true); //mark as Longdouble
-    dbgcmdnew("DataAscii\1da", cbInstrDataAscii, true); //mark as Ascii
-    dbgcmdnew("DataUnicode\1du", cbInstrDataUnicode, true); //mark as Unicode
-    dbgcmdnew("DataCode\1dc", cbInstrDataCode, true); //mark as Code
+    dbgcmdnew("DataFloat,DataReal4,df", cbInstrDataFloat, true); //mark as Float
+    dbgcmdnew("DataDouble,DataReal8", cbInstrDataDouble, true); //mark as Double
+    dbgcmdnew("DataLongdouble,DataReal10", cbInstrDataLongdouble, true); //mark as Longdouble
+    dbgcmdnew("DataAscii,da", cbInstrDataAscii, true); //mark as Ascii
+    dbgcmdnew("DataUnicode,du", cbInstrDataUnicode, true); //mark as Unicode
+    dbgcmdnew("DataCode,dc", cbInstrDataCode, true); //mark as Code
     dbgcmdnew("DataJunk", cbInstrDataJunk, true); //mark as Junk
     dbgcmdnew("DataMiddle", cbInstrDataMiddle, true); //mark as Middle
 
@@ -355,7 +419,7 @@ static void registercommands()
     dbgcmdnew("AddArg", cbInstrAddArg, false); //AddArg
     dbgcmdnew("AppendArg", cbInstrAppendArg, false); //AppendArg
     dbgcmdnew("SizeofType", cbInstrSizeofType, false); //SizeofType
-    dbgcmdnew("VisitType", cbInstrVisitType, false); //VisitType
+    dbgcmdnew("VisitType,DisplayType,dt", cbInstrVisitType, false); //VisitType
     dbgcmdnew("ClearTypes", cbInstrClearTypes, false); //ClearTypes
     dbgcmdnew("RemoveType", cbInstrRemoveType, false); //RemoveType
     dbgcmdnew("EnumTypes", cbInstrEnumTypes, false); //EnumTypes
@@ -363,19 +427,29 @@ static void registercommands()
     dbgcmdnew("ParseTypes", cbInstrParseTypes, false); //ParseTypes
 
     //plugins
-    dbgcmdnew("StartScylla\1scylla\1imprec", cbDebugStartScylla, false); //start scylla
-    dbgcmdnew("plugload\1pluginload\1loadplugin", cbInstrPluginLoad, false); //load plugin
-    dbgcmdnew("plugunload\1pluginunload\1unloadplugin", cbInstrPluginUnload, false); //unload plugin
+    dbgcmdnew("StartScylla,scylla,imprec", cbDebugStartScylla, false); //start scylla
+    dbgcmdnew("plugload,pluginload,loadplugin", cbInstrPluginLoad, false); //load plugin
+    dbgcmdnew("plugunload,pluginunload,unloadplugin", cbInstrPluginUnload, false); //unload plugin
+    dbgcmdnew("plugreload,pluginreload,reloadplugin", cbInstrPluginReload, false); //reload plugin
 
     //script
     dbgcmdnew("scriptload", cbScriptLoad, false);
     dbgcmdnew("msg", cbScriptMsg, false);
     dbgcmdnew("msgyn", cbScriptMsgyn, false);
     dbgcmdnew("log", cbInstrLog, false); //log command with superawesome hax
-    dbgcmdnew("scriptdll\1dllscript", cbScriptDll, false); //execute a script DLL
+    dbgcmdnew("htmllog", cbInstrHtmlLog, false); //command for testing
+    dbgcmdnew("scriptdll,dllscript", cbScriptDll, false); //execute a script DLL
+    dbgcmdnew("scriptcmd", cbScriptCmd, false); // execute a script command
+    dbgcmdnew("scriptrun", cbScriptRun, false); // run the currently-loaded script
+    dbgcmdnew("scriptexec", cbScriptExec, false); // run a script file
+    dbgcmdnew("testassert", cbInstrTestAssert, false); // test assertion
+    dbgcmdnew("testfinalize", cbInstrTestFinalize, false); // test finalization
+    dbgcmdnew("testscript", cbInstrTestScript, false); // internal startup test script wrapper
+    dbgcmdnew("settingset", cbInstrSettingSet, false); // set or unset a setting
 
     //gui
-    dbgcmdnew("disasm\1dis\1d", cbDebugDisasm, true); //doDisasm
+    dbgcmdnew("showthreadid", cbShowThreadId, false); // show given thread in threads
+    dbgcmdnew("disasm,dis,d", cbDebugDisasm, true); //doDisasm
     dbgcmdnew("dump", cbDebugDump, true); //dump at address
     dbgcmdnew("sdump", cbDebugStackDump, true); //dump at stack address
     dbgcmdnew("memmapdump", cbDebugMemmapdump, true);
@@ -385,56 +459,70 @@ static void registercommands()
     dbgcmdnew("setfreezestack", cbDebugSetfreezestack, false); //freeze the stack from auto updates
     dbgcmdnew("refinit", cbInstrRefinit, false);
     dbgcmdnew("refadd", cbInstrRefadd, false);
-    dbgcmdnew("EnableLog\1LogEnable", cbInstrEnableLog, false); //enable log
-    dbgcmdnew("DisableLog\1LogDisable", cbInstrDisableLog, false); //disable log
-    dbgcmdnew("ClearLog\1cls\1lc\1lclr", cbClearLog, false); //clear the log
+    dbgcmdnew("refget", cbInstrRefGet, false);
+    dbgcmdnew("EnableLog,LogEnable", cbInstrEnableLog, false); //enable log
+    dbgcmdnew("DisableLog,LogDisable", cbInstrDisableLog, false); //disable log
+    dbgcmdnew("ClearLog,cls,lc,lclr", cbClearLog, false); //clear the log
+    dbgcmdnew("SaveLog,LogSave", cbSaveLog, false); //save the log
+    dbgcmdnew("RedirectLog,LogRedirect", cbRedirectLog, false); //redirect the log
+    dbgcmdnew("StopRedirectLog,LogRedirectStop", cbStopRedirectLog, false); //stop redirecting the log
     dbgcmdnew("AddFavouriteTool", cbInstrAddFavTool, false); //add favourite tool
     dbgcmdnew("AddFavouriteCommand", cbInstrAddFavCmd, false); //add favourite command
-    dbgcmdnew("AddFavouriteToolShortcut\1SetFavouriteToolShortcut", cbInstrSetFavToolShortcut, false); //set favourite tool shortcut
+    dbgcmdnew("AddFavouriteToolShortcut,SetFavouriteToolShortcut", cbInstrSetFavToolShortcut, false); //set favourite tool shortcut
     dbgcmdnew("FoldDisassembly", cbInstrFoldDisassembly, true); //fold disassembly segment
+    dbgcmdnew("guiupdatetitle", cbDebugUpdateTitle, true); // set relevant disassembly title
+    dbgcmdnew("showref", cbShowReferences, false); // show references window
+    dbgcmdnew("symfollow", cbSymbolsFollow, false); // follow address in symbols tab
+    dbgcmdnew("gototrace,tracegoto", cbGotoTrace, false); // goto index in trace tab
 
     //misc
     dbgcmdnew("chd", cbInstrChd, false); //Change directory
-    dbgcmdnew("zzz\1doSleep", cbInstrZzz, false); //sleep
+    dbgcmdnew("zzz,doSleep", cbInstrZzz, false); //sleep
 
-    dbgcmdnew("HideDebugger\1dbh\1hide", cbDebugHide, true); //HideDebugger
+    dbgcmdnew("HideDebugger,dbh,hide", cbDebugHide, true); //HideDebugger
     dbgcmdnew("loadlib", cbDebugLoadLib, true); //Load DLL
     dbgcmdnew("freelib", cbDebugFreeLib, true); //Unload DLL TODO: undocumented
     dbgcmdnew("asm", cbInstrAssemble, true); //assemble instruction
     dbgcmdnew("gpa", cbInstrGpa, true); //get proc address
 
-    dbgcmdnew("setjit\1jitset", cbDebugSetJIT, false); //set JIT
-    dbgcmdnew("getjit\1jitget", cbDebugGetJIT, false); //get JIT
-    dbgcmdnew("getjitauto\1jitgetauto", cbDebugGetJITAuto, false); //get JIT Auto
-    dbgcmdnew("setjitauto\1jitsetauto", cbDebugSetJITAuto, false); //set JIT Auto
+    dbgcmdnew("setjit,jitset", cbDebugSetJIT, false); //set JIT
+    dbgcmdnew("getjit,jitget", cbDebugGetJIT, false); //get JIT
+    dbgcmdnew("getjitauto,jitgetauto", cbDebugGetJITAuto, false); //get JIT Auto
+    dbgcmdnew("setjitauto,jitsetauto", cbDebugSetJITAuto, false); //set JIT Auto
 
-    dbgcmdnew("getcommandline\1getcmdline", cbDebugGetCmdline, true); //Get CmdLine
-    dbgcmdnew("setcommandline\1setcmdline", cbDebugSetCmdline, true); //Set CmdLine
+    dbgcmdnew("getcommandline,getcmdline", cbDebugGetCmdline, true); //Get CmdLine
+    dbgcmdnew("setcommandline,setcmdline", cbDebugSetCmdline, true); //Set CmdLine
 
     dbgcmdnew("mnemonichelp", cbInstrMnemonichelp, false); //mnemonic help
     dbgcmdnew("mnemonicbrief", cbInstrMnemonicbrief, false); //mnemonic brief
 
     dbgcmdnew("config", cbInstrConfig, false); //get or set config uint
-    dbgcmdnew("restartadmin\1runas\1adminrestart", cbInstrRestartadmin, false); //restart x64dbg as administrator
+    dbgcmdnew("restartadmin,runas,adminrestart", cbInstrRestartadmin, false); //restart x64dbg as administrator
 
     //undocumented
     dbgcmdnew("bench", cbDebugBenchmark, true); //benchmark test (readmem etc)
     dbgcmdnew("dprintf", cbPrintf, false); //printf
-    dbgcmdnew("setstr\1strset", cbInstrSetstr, false); //set a string variable
-    dbgcmdnew("getstr\1strget", cbInstrGetstr, false); //get a string variable
-    dbgcmdnew("copystr\1strcpy", cbInstrCopystr, true); //write a string variable to memory
-    dbgcmdnew("capstone", cbInstrCapstone, true); //disassemble using capstone
+    dbgcmdnew("setstr,strset", cbInstrSetstr, false); //set a string variable
+    dbgcmdnew("getstr,strget", cbInstrGetstr, false); //get a string variable
+    dbgcmdnew("copystr,strcpy", cbInstrCopystr, true); //write a string variable to memory
+    dbgcmdnew("zydis", cbInstrZydis, true); //disassemble using zydis
     dbgcmdnew("visualize", cbInstrVisualize, true); //visualize analysis
     dbgcmdnew("meminfo", cbInstrMeminfo, true); //command to debug memory map bugs
     dbgcmdnew("briefcheck", cbInstrBriefcheck, true); //check if mnemonic briefs are missing
     dbgcmdnew("focusinfo", cbInstrFocusinfo, false);
-    dbgcmdnew("printstack\1logstack", cbInstrPrintStack, true); //print the call stack
+    dbgcmdnew("printstack,logstack", cbInstrPrintStack, true); //print the call stack
+    dbgcmdnew("flushlog", cbInstrFlushlog, false); //flush the log
+    dbgcmdnew("AnimateWait", cbInstrAnimateWait, true); //Wait for the debuggee to pause.
+    dbgcmdnew("dbdecompress", cbInstrDbdecompress, false); //Decompress a database.
+    dbgcmdnew("DebugFlags", cbInstrDebugFlags, false); //Set ntdll LdrpDebugFlags
+    dbgcmdnew("LabelRuntimeFunctions", cbInstrLabelRuntimeFunctions, true); //Label exception directory entries
+    dbgcmdnew("cmdtest", cbInstrCmdTest, false); //log argv verbatim
 };
 
 bool cbCommandProvider(char* cmd, int maxlen)
 {
     MESSAGE msg;
-    MsgWait(gMsgStack, &msg);
+    MsgWait(gMsgQueue, &msg);
     if(bStopCommandLoopThread)
         return false;
     char* newcmd = (char*)msg.param1;
@@ -456,7 +544,7 @@ extern "C" DLL_EXPORT bool _dbg_dbgcmdexec(const char* cmd)
     int len = (int)strlen(cmd);
     char* newcmd = (char*)emalloc((len + 1) * sizeof(char), "_dbg_dbgcmdexec:newcmd");
     strcpy_s(newcmd, len + 1, cmd);
-    return MsgSend(gMsgStack, 0, (duint)newcmd, 0);
+    return MsgSend(gMsgQueue, 0, (duint)newcmd, 0);
 }
 
 static DWORD WINAPI DbgCommandLoopThread(void* a)
@@ -494,7 +582,10 @@ static DWORD WINAPI DbgScriptDllExecThread(void* a)
     if(FreeLibrary(hScriptDll))
         dputs(QT_TRANSLATE_NOOP("DBG", "success!\n"));
     else
-        dprintf(QT_TRANSLATE_NOOP("DBG", "failure (%08X)...\n"), GetLastError());
+    {
+        String error = stringformatinline(StringUtils::sprintf("{winerror@%x}", GetLastError()));
+        dprintf(QT_TRANSLATE_NOOP("DBG", "failure (%s)...\n"), error.c_str());
+    }
 
     return 0;
 }
@@ -528,34 +619,46 @@ static bool DbgScriptDllExec(const char* dll)
                 dputs(QT_TRANSLATE_NOOP("DBG", "[Script DLL] \"Start\" returned!\n"));
             }
             else
-                dprintf(QT_TRANSLATE_NOOP("DBG", "[Script DLL] Failed to find the exports \"AsyncStart\" or \"Start\" (%s)!\n"), ErrorCodeToName(GetLastError()).c_str());
+            {
+                String error = stringformatinline(StringUtils::sprintf("{winerror@%x}", GetLastError()));
+                dprintf(QT_TRANSLATE_NOOP("DBG", "[Script DLL] Failed to find the exports \"AsyncStart\" or \"Start\" (%s)!\n"), error.c_str());
+            }
 
             dprintf(QT_TRANSLATE_NOOP("DBG", "[Script DLL] Calling FreeLibrary..."));
             if(FreeLibrary(hScriptDll))
                 dputs(QT_TRANSLATE_NOOP("DBG", "success!\n"));
             else
-                dprintf(QT_TRANSLATE_NOOP("DBG", "failure (%s)...\n"), ErrorCodeToName(GetLastError()).c_str());
+            {
+                String error = stringformatinline(StringUtils::sprintf("{winerror@%x}", GetLastError()));
+                dprintf(QT_TRANSLATE_NOOP("DBG", "failure (%s)...\n"), error.c_str());
+            }
         }
     }
     else
-        dprintf(QT_TRANSLATE_NOOP("DBG", "[Script DLL] LoadLibary failed (%s)!\n"), ErrorCodeToName(GetLastError()).c_str());
+    {
+        String error = stringformatinline(StringUtils::sprintf("{winerror@%x}", GetLastError()));
+        dprintf(QT_TRANSLATE_NOOP("DBG", "[Script DLL] LoadLibary failed (%s)!\n"), error.c_str());
+    }
 
     return true;
 }
 
-static DWORD WINAPI loadDbThread(LPVOID)
+static DWORD WINAPI loadDbThread(LPVOID hEvent)
 {
-    // Load mnemonic help database
-    String mnemonicHelpData;
-    if(FileHelper::ReadAllText(StringUtils::sprintf("%s\\..\\mnemdb.json", szProgramDir), mnemonicHelpData))
     {
-        if(MnemonicHelp::loadFromText(mnemonicHelpData.c_str()))
-            dputs(QT_TRANSLATE_NOOP("DBG", "Mnemonic help database loaded!"));
+        // Take exclusive ownership over the modules to prevent a race condition with cbCreateProcess
+        EXCLUSIVE_ACQUIRE(LockModules);
+
+        // Signal the startup thread that we have the lock
+        SetEvent(hEvent);
+
+        // Load syscall indices
+        dputs(QT_TRANSLATE_NOOP("DBG", "Retrieving syscall indices..."));
+        if(SyscallInit())
+            dputs(QT_TRANSLATE_NOOP("DBG", "Syscall indices loaded!"));
         else
-            dputs(QT_TRANSLATE_NOOP("DBG", "Failed to load mnemonic help database..."));
+            dputs(QT_TRANSLATE_NOOP("DBG", "Failed to load syscall indices..."));
     }
-    else
-        dputs(QT_TRANSLATE_NOOP("DBG", "Failed to read mnemonic help database..."));
 
     // Load error codes
     if(ErrorCodeInit(StringUtils::sprintf("%s\\..\\errordb.txt", szProgramDir)))
@@ -575,9 +678,15 @@ static DWORD WINAPI loadDbThread(LPVOID)
     else
         dputs(QT_TRANSLATE_NOOP("DBG", "Failed to load NTSTATUS codes..."));
 
+    // Load Windows constants
+    if(ConstantCodeInit(StringUtils::sprintf("%s\\..\\winconstants.txt", szProgramDir)))
+        dputs(QT_TRANSLATE_NOOP("DBG", "Windows constant database loaded!"));
+    else
+        dputs(QT_TRANSLATE_NOOP("DBG", "Failed to load Windows constants..."));
+
     // Load global notes
     dputs(QT_TRANSLATE_NOOP("DBG", "Reading notes file..."));
-    notesFile = String(szProgramDir) + "\\notes.txt";
+    notesFile = String(szUserDir) + "\\notes.txt";
     String text;
     if(!FileExists(notesFile.c_str()) || FileHelper::ReadAllText(notesFile, text))
         GuiSetGlobalNotes(text.c_str());
@@ -589,23 +698,155 @@ static DWORD WINAPI loadDbThread(LPVOID)
     return 0;
 }
 
-extern "C" DLL_EXPORT const char* _dbg_dbginit()
+static String escape(String cmdline)
+{
+    StringUtils::ReplaceAll(cmdline, "\\", "\\\\");
+    StringUtils::ReplaceAll(cmdline, "\"", "\\\"");
+    return cmdline;
+}
+
+class CommandlineArguments : public ArgumentParser
+{
+public:
+    String filename;
+    std::vector<std::string> arguments;
+    String workingDir;
+    String pid;
+    String tid;
+    String event;
+    String command;
+    String commandFile;
+    String userDir;
+    std::vector<std::string> plugins;
+    bool testing = false;
+    bool help = false;
+
+    CommandlineArguments() : ArgumentParser(ArchValue("x32dbg", "x64dbg"))
+    {
+        addPositional("filename", filename, "Filename of program to debug.");
+        addExtra(arguments);
+
+        addString("-workingDir", workingDir, "Current working directory of new process. Defaults to current working directory if not specified.");
+        addString("-pid", pid, "Process ID to attach to.");
+        addString("-tid", tid, "Thread Identifier (TID) of the thread to resume after attaching (PLMDebug).");
+        addString("-event", event, "Handle to an Event Object to signal on attach (JIT).");
+        addString("-userdir", userDir, "Explicit user directory. This is handled before debugger start-up and is accepted here for completeness.");
+
+        addString("-c", command, "Command to execute Specifies the initial debugger command to run at start-up.");
+        addString("-cf", commandFile, "Specifies the path and name of a script file. This script file is executed as soon as the debugger is started.");
+        addStrings("-plugin", plugins, "Preload a plugin by direct path. Can be specified multiple times.");
+        addBool("-testing", testing, "Enable one-shot testing mode.");
+
+        addString("-p", pid, "Alias for -pid.");
+        addString("-a", pid, "Alias for -pid.");
+        addString("-e", event, "Alias for -event");
+
+        addBool("-help", help, "Show this message.");
+    }
+};
+
+static const char* parseCommandlineArguments(CommandlineArguments & args)
+{
+    int argc = 0;
+    auto argvW = std::unique_ptr<wchar_t* [], decltype(&::LocalFree)>(CommandLineToArgvW(GetCommandLineW(), &argc), ::LocalFree);
+    auto argvS = std::make_unique<String[]>(argc);
+    auto argvA = std::make_unique<const char* []>(argc);
+    for(int i = 0; i < argc; ++i)
+    {
+        argvS[i] = StringUtils::Utf16ToUtf8(argvW[i]);
+        argvA[i] = argvS[i].c_str();
+    }
+
+    try
+    {
+        args.parse(argc, argvA.get());
+    }
+    catch(const std::exception & e)
+    {
+        return _strdup(StringUtils::sprintf("Error: %s\n\nHelp:\n%s\n", e.what(), args.helpStr().c_str()).c_str());
+    }
+    if(args.help)
+        return _strdup(args.helpStr().c_str());
+    return nullptr;
+}
+
+static String resolveWorkingDirectory(const CommandlineArguments & args)
+{
+    // Default to current working directory if not specified otherwise
+    auto workingDir = args.workingDir;
+    if(workingDir.empty())
+        workingDir = StringUtils::Utf16ToUtf8(BridgeWorkingDirectory());
+    else
+        while(!workingDir.empty() && workingDir.back() == '\\')
+            workingDir.pop_back();
+    return workingDir;
+}
+
+static const char* applyCommandlineArguments(const CommandlineArguments & args)
+{
+    auto workingDir = resolveWorkingDirectory(args);
+
+    for(const auto & plugin : args.plugins)
+    {
+        if(pluginisloaded(plugin.c_str()))
+            continue;
+        if(!pluginload(plugin.c_str()))
+            return _strdup(StringUtils::sprintf("Error: Failed to load plugin \"%s\".\n", plugin.c_str()).c_str());
+    }
+
+    if(!args.filename.empty())
+    {
+        std::string cmdline;
+        for(const auto & arg : args.arguments)
+            cmdline += StringUtils::sprintf("\"%s\" ", escape(arg).c_str());
+        DbgCmdExec(StringUtils::sprintf(R"(scriptcmd init "%s", "%s", "%s")", escape(args.filename).c_str(), escape(cmdline).c_str(), escape(workingDir).c_str()).c_str());
+    }
+    else if(!args.pid.empty())
+    {
+        auto event = args.event.empty() ? "0" : args.event;
+        auto tid = args.tid.empty() ? "0" : args.tid;
+        DbgCmdExec(StringUtils::sprintf("scriptcmd attach .%s, .%s, .%s", args.pid.c_str(), event.c_str(), tid.c_str()).c_str());
+    }
+
+    if(!args.command.empty())
+    {
+        StringList commands;
+        cmdsplit(args.command.c_str(), commands);
+        for(const auto & command : commands)
+            DbgCmdExec(("scriptcmd " + command).c_str());
+    }
+
+    if(!args.commandFile.empty())
+    {
+        auto commandFile = args.commandFile;
+        if(PathIsRelativeW(StringUtils::Utf8ToUtf16(commandFile).c_str()))
+            commandFile = workingDir + "\\" + commandFile;
+        if(!FileExists(commandFile.c_str()))
+            return _strdup(StringUtils::sprintf("Error: Command file \"%s\" couldn't be opened.\n", commandFile.c_str()).c_str());
+        if(args.testing)
+            DbgCmdExec(StringUtils::sprintf("testscript \"%s\"", commandFile.c_str()).c_str());
+        else
+            DbgCmdExec(StringUtils::sprintf("scriptexec \"%s\"", commandFile.c_str()).c_str());
+    }
+
+    if(args.testing)
+        DbgCmdExec("testfinalize");
+
+    return nullptr;
+}
+
+extern "C" DLL_EXPORT const char* _dbg_dbginit(bool blocking)
 {
     if(!EngineCheckStructAlignment(UE_STRUCT_TITAN_ENGINE_CONTEXT, sizeof(TITAN_ENGINE_CONTEXT_t)))
         return "Invalid TITAN_ENGINE_CONTEXT_t alignment!";
 
     static_assert(sizeof(TITAN_ENGINE_CONTEXT_t) == sizeof(REGISTERCONTEXT), "Invalid REGISTERCONTEXT alignment!");
 
-    wchar_t wszDir[deflen] = L"";
-    if(!GetModuleFileNameW(hInst, wszDir, deflen))
-        return "GetModuleFileNameW failed!";
-    strcpy_s(szProgramDir, StringUtils::Utf16ToUtf8(wszDir).c_str());
-    int len = (int)strlen(szProgramDir);
-    while(szProgramDir[len] != '\\')
-        len--;
-    szProgramDir[len] = 0;
+    strcpy_s(szDllLoaderPath, szProgramDir);
+    strcat_s(szDllLoaderPath, "\\loaddll.exe");
+
 #ifdef ENABLE_MEM_TRACE
-    strcpy_s(alloctrace, szProgramDir);
+    strcpy_s(alloctrace, szUserDir);
     strcat_s(alloctrace, "\\alloctrace.txt");
     DeleteFileW(StringUtils::Utf8ToUtf16(alloctrace).c_str());
     setalloctrace(alloctrace);
@@ -613,6 +854,7 @@ extern "C" DLL_EXPORT const char* _dbg_dbginit()
 
     dputs(QT_TRANSLATE_NOOP("DBG", "Initializing wait objects..."));
     waitinitialize();
+    SafeDbghelpInitialize();
     dputs(QT_TRANSLATE_NOOP("DBG", "Initializing debugger..."));
     dbginit();
     dputs(QT_TRANSLATE_NOOP("DBG", "Initializing debugger functions..."));
@@ -621,25 +863,17 @@ extern "C" DLL_EXPORT const char* _dbg_dbginit()
     dputs(QT_TRANSLATE_NOOP("DBG", "Setting JSON memory management functions..."));
     json_set_alloc_funcs(json_malloc, json_free);
     //#endif //ENABLE_MEM_TRACE
-    dputs(QT_TRANSLATE_NOOP("DBG", "Initializing capstone..."));
-    Capstone::GlobalInitialize();
-    dputs(QT_TRANSLATE_NOOP("DBG", "Initializing Yara..."));
-    if(yr_initialize() != ERROR_SUCCESS)
-        return "Failed to initialize Yara!";
     dputs(QT_TRANSLATE_NOOP("DBG", "Getting directory information..."));
 
-    strcpy_s(scriptDllDir, szProgramDir);
+    strcpy_s(scriptDllDir, szUserDir);
     strcat_s(scriptDllDir, "\\scripts\\");
     initDataInstMap();
 
-    dputs(QT_TRANSLATE_NOOP("DBG", "Start file read thread..."));
-    CloseHandle(CreateThread(nullptr, 0, loadDbThread, nullptr, 0, nullptr));
-
     // Create database directory in the local debugger folder
-    DbSetPath(StringUtils::sprintf("%s\\db", szProgramDir).c_str(), nullptr);
+    DbSetPath(StringUtils::sprintf("%s\\db", szUserDir).c_str(), nullptr);
 
     char szLocalSymbolPath[MAX_PATH] = "";
-    strcpy_s(szLocalSymbolPath, szProgramDir);
+    strcpy_s(szLocalSymbolPath, szUserDir);
     strcat_s(szLocalSymbolPath, "\\symbols");
 
     Memory<char*> cachePath(MAX_SETTING_SIZE + 1);
@@ -652,7 +886,7 @@ extern "C" DLL_EXPORT const char* _dbg_dbginit()
     {
         if(_strnicmp(cachePath(), ".\\", 2) == 0)
         {
-            strncpy_s(szSymbolCachePath, szProgramDir, _TRUNCATE);
+            strncpy_s(szSymbolCachePath, szUserDir, _TRUNCATE);
             strncat_s(szSymbolCachePath, cachePath() + 1, _TRUNCATE);
         }
         else
@@ -671,23 +905,47 @@ extern "C" DLL_EXPORT const char* _dbg_dbginit()
         }
     }
     dprintf(QT_TRANSLATE_NOOP("DBG", "Symbol Path: %s\n"), szSymbolCachePath);
-    SetCurrentDirectoryW(StringUtils::Utf8ToUtf16(szProgramDir).c_str());
+
+    dputs(QT_TRANSLATE_NOOP("DBG", "Start file read thread..."));
+    {
+        auto hEvent = CreateEventW(nullptr, false, FALSE, nullptr);
+        auto hThread = CreateThread(nullptr, 0, loadDbThread, hEvent, 0, nullptr);
+        // Wait until the loadDbThread signals it has started
+        WaitForSingleObject(hEvent, INFINITE);
+        CloseHandle(hEvent);
+        if(blocking)
+            WaitForSingleObject(hThread, INFINITE);
+        CloseHandle(hThread);
+    }
+
     dputs(QT_TRANSLATE_NOOP("DBG", "Allocating message stack..."));
-    gMsgStack = MsgAllocStack();
-    if(!gMsgStack)
+    gMsgQueue = MsgAllocQueue();
+    if(!gMsgQueue)
         return "Could not allocate message stack!";
     dputs(QT_TRANSLATE_NOOP("DBG", "Initializing global script variables..."));
     varinit();
     dputs(QT_TRANSLATE_NOOP("DBG", "Registering debugger commands..."));
     registercommands();
+
+    CommandlineArguments args;
+    if(const char* argError = parseCommandlineArguments(args))
+        return argError;
+    TestInitialize(args.testing);
+
     dputs(QT_TRANSLATE_NOOP("DBG", "Registering GUI command handler..."));
     ExpressionFunctions::Init();
     dputs(QT_TRANSLATE_NOOP("DBG", "Registering expression functions..."));
-    SCRIPTTYPEINFO info;
+    FormatFunctions::Init();
+    dputs(QT_TRANSLATE_NOOP("DBG", "Registering format functions..."));
+    SCRIPTTYPEINFO info = {};
     strcpy_s(info.name, GuiTranslateText(QT_TRANSLATE_NOOP("DBG", "Default")));
-    info.id = 0;
-    info.execute = DbgCmdExec;
-    info.completeCommand = nullptr;
+    info.execute = [](const char* cmd)
+    {
+        if(!DbgCmdExec(cmd))
+            return false;
+        GuiFlushLog();
+        return true;
+    };
     GuiRegisterScriptLanguage(&info);
     dputs(QT_TRANSLATE_NOOP("DBG", "Registering Script DLL command handler..."));
     strcpy_s(info.name, GuiTranslateText(QT_TRANSLATE_NOOP("DBG", "Script DLL")));
@@ -699,26 +957,21 @@ extern "C" DLL_EXPORT const char* _dbg_dbginit()
     strcpy_s(plugindir, szProgramDir);
     strcat_s(plugindir, "\\plugins");
     CreateDirectoryW(StringUtils::Utf8ToUtf16(plugindir).c_str(), nullptr);
-    CreateDirectoryW(StringUtils::Utf8ToUtf16(StringUtils::sprintf("%s\\memdumps", szProgramDir)).c_str(), nullptr);
-    dputs(QT_TRANSLATE_NOOP("DBG", "Loading plugins..."));
-    pluginloadall(plugindir);
-    dputs(QT_TRANSLATE_NOOP("DBG", "Handling command line..."));
-    //handle command line
-    int argc = 0;
-    wchar_t** argv = CommandLineToArgvW(GetCommandLineW(), &argc);
-    if(argc == 2) //1 argument (init filename)
-        DbgCmdExec(StringUtils::Utf16ToUtf8(StringUtils::sprintf(L"init \"%s\"", argv[1])).c_str());
-    else if(argc == 3)  //2 arguments (init filename, cmdline)
-        DbgCmdExec(StringUtils::Utf16ToUtf8(StringUtils::sprintf(L"init \"%s\", \"%s\"", argv[1], argv[2])).c_str());
-    else if(argc == 4)  //3 arguments (init filename, cmdline, currentdir)
-        DbgCmdExec(StringUtils::Utf16ToUtf8(StringUtils::sprintf(L"init \"%s\", \"%s\", \"%s\"", argv[1], argv[2], argv[3])).c_str());
-    else if(argc == 5 && !_wcsicmp(argv[1], L"-a") && !_wcsicmp(argv[3], L"-e"))  //4 arguments (JIT)
-        DbgCmdExec(StringUtils::Utf16ToUtf8(StringUtils::sprintf(L"attach .%s, .%s", argv[2], argv[4])).c_str()); //attach pid, event
-    LocalFree(argv);
-
+    pluginsetdirectory(plugindir);
+    CreateDirectoryW(StringUtils::Utf8ToUtf16(StringUtils::sprintf("%s\\memdumps", szUserDir)).c_str(), nullptr);
     dputs(QT_TRANSLATE_NOOP("DBG", "Initialization successful!"));
     bIsStopped = false;
-    return nullptr;
+    if(args.testing)
+        dputs(QT_TRANSLATE_NOOP("DBG", "Testing mode enabled, skipping default plugin autoload..."));
+    else
+    {
+        dputs(QT_TRANSLATE_NOOP("DBG", "Loading plugins..."));
+        pluginloadall();
+    }
+    _dbg_sendmessage(DBG_SETTINGS_UPDATED, nullptr, nullptr);
+    dputs(QT_TRANSLATE_NOOP("DBG", "Handling command line..."));
+    dprintf("  %s\n", StringUtils::Utf16ToUtf8(GetCommandLineW()).c_str());
+    return applyCommandlineArguments(args);
 }
 
 /**
@@ -726,28 +979,23 @@ extern "C" DLL_EXPORT const char* _dbg_dbginit()
 */
 extern "C" DLL_EXPORT void _dbg_dbgexitsignal()
 {
-    dputs(QT_TRANSLATE_NOOP("DBG", "Stopping running debuggee..."));
-    cbDebugStop(0, 0);
-    dputs(QT_TRANSLATE_NOOP("DBG", "Waiting for the debuggee to be stopped..."));
-    if(!waitfor(WAITID_STOP, 10000)) //after this, debugging stopped
-    {
-        dputs(QT_TRANSLATE_NOOP("DBG", "The debuggee does not close after 10 seconds. Probably the debugger state has been corrupted."));
-    }
-    dputs(QT_TRANSLATE_NOOP("DBG", "Aborting scripts..."));
-    scriptabort();
-    dputs(QT_TRANSLATE_NOOP("DBG", "Unloading plugins..."));
-    pluginunloadall();
     dputs(QT_TRANSLATE_NOOP("DBG", "Stopping command thread..."));
     bStopCommandLoopThread = true;
-    MsgFreeStack(gMsgStack);
-    WaitForThreadTermination(hCommandLoopThread, 10000);
+    MsgFreeQueue(gMsgQueue);
+    WaitForThreadTermination(hCommandLoopThread);
+    dputs(QT_TRANSLATE_NOOP("DBG", "Stopping running debuggee..."));
+    cbDebugStop(0, 0); //after this, debugging stopped
+    dputs(QT_TRANSLATE_NOOP("DBG", "Aborting scripts..."));
+    ScriptInterruptAwait(ScriptInterrupt::AbortShutdown);
+    dputs(QT_TRANSLATE_NOOP("DBG", "Unloading plugins..."));
+    pluginunloadall();
+    TestShutdown();
     dputs(QT_TRANSLATE_NOOP("DBG", "Cleaning up allocated data..."));
     cmdfree();
     varfree();
-    yr_finalize();
-    Capstone::GlobalFinalize();
     dputs(QT_TRANSLATE_NOOP("DBG", "Cleaning up wait objects..."));
     waitdeinitialize();
+    SafeDbghelpDeinitialize();
     dputs(QT_TRANSLATE_NOOP("DBG", "Cleaning up debugger threads..."));
     dbgstop();
     dputs(QT_TRANSLATE_NOOP("DBG", "Saving notes..."));

@@ -11,17 +11,328 @@
 #include "jit.h"
 #include "mnemonichelp.h"
 #include "commandline.h"
+#include "stringformat.h"
+
+static bool IsAtLeastVista()
+{
+    RTL_OSVERSIONINFOW version = {};
+    version.dwOSVersionInfoSize = sizeof(version);
+    return NT_SUCCESS(RtlGetVersion(&version)) && version.dwMajorVersion >= 6;
+}
+
+static int GetHeapFlagsOffset(bool x64)
+{
+    if(x64)
+        return IsAtLeastVista() ? 0x70 : 0x14;
+    return IsAtLeastVista() ? 0x40 : 0x0C;
+}
+
+static int GetHeapForceFlagsOffset(bool x64)
+{
+    if(x64)
+        return IsAtLeastVista() ? 0x74 : 0x18;
+    return IsAtLeastVista() ? 0x44 : 0x10;
+}
+
+#ifdef _WIN64
+#pragma pack(push, 4)
+struct PEB32_PARTIAL
+{
+    BOOLEAN InheritedAddressSpace;
+    BOOLEAN ReadImageFileExecOptions;
+    BOOLEAN BeingDebugged;
+    BOOLEAN BitField;
+    ULONG Mutant;
+    ULONG ImageBaseAddress;
+    ULONG Ldr;
+    ULONG ProcessParameters;
+    ULONG SubSystemData;
+    ULONG ProcessHeap;
+    ULONG FastPebLock;
+    ULONG AtlThunkSListPtr;
+    ULONG IFEOKey;
+    ULONG CrossProcessFlags;
+    ULONG KernelCallbackTable;
+    ULONG SystemReserved;
+    ULONG AtlThunkSListPtr32;
+    ULONG ApiSetMap;
+    ULONG TlsExpansionCounter;
+    ULONG TlsBitmap;
+    ULONG TlsBitmapBits[2];
+    ULONG ReadOnlySharedMemoryBase;
+    ULONG SharedData;
+    ULONG ReadOnlyStaticServerData;
+    ULONG AnsiCodePageData;
+    ULONG OemCodePageData;
+    ULONG UnicodeCaseTableData;
+    ULONG NumberOfProcessors;
+    ULONG NtGlobalFlag;
+};
+#pragma pack(pop)
+#else
+#pragma pack(push, 8)
+struct PEB64_PARTIAL
+{
+    BOOLEAN InheritedAddressSpace;
+    BOOLEAN ReadImageFileExecOptions;
+    BOOLEAN BeingDebugged;
+    BOOLEAN BitField;
+    ULONG64 Mutant;
+    ULONG64 ImageBaseAddress;
+    ULONG64 Ldr;
+    ULONG64 ProcessParameters;
+    ULONG64 SubSystemData;
+    ULONG64 ProcessHeap;
+    ULONG64 FastPebLock;
+    ULONG64 AtlThunkSListPtr;
+    ULONG64 IFEOKey;
+    ULONG CrossProcessFlags;
+    ULONG Padding0;
+    ULONG64 KernelCallbackTable;
+    ULONG SystemReserved;
+    ULONG AtlThunkSListPtr32;
+    ULONG64 ApiSetMap;
+    ULONG TlsExpansionCounter;
+    ULONG Padding1;
+    ULONG64 TlsBitmap;
+    ULONG TlsBitmapBits[2];
+    ULONG64 ReadOnlySharedMemoryBase;
+    ULONG64 SharedData;
+    ULONG64 ReadOnlyStaticServerData;
+    ULONG64 AnsiCodePageData;
+    ULONG64 OemCodePageData;
+    ULONG64 UnicodeCaseTableData;
+    ULONG NumberOfProcessors;
+    ULONG NtGlobalFlag;
+};
+#pragma pack(pop)
+
+typedef NTSTATUS(NTAPI* NtWow64QueryInformationProcess64_t)(HANDLE ProcessHandle, PROCESSINFOCLASS ProcessInformationClass, PVOID ProcessInformation, ULONG ProcessInformationLength, PULONG ReturnLength);
+typedef NTSTATUS(NTAPI* NtWow64ReadVirtualMemory64_t)(HANDLE ProcessHandle, ULONG64 BaseAddress, PVOID Buffer, ULONG64 Size, PULONG64 NumberOfBytesRead);
+typedef NTSTATUS(NTAPI* NtWow64WriteVirtualMemory64_t)(HANDLE ProcessHandle, ULONG64 BaseAddress, PVOID Buffer, ULONG64 Size, PULONG64 NumberOfBytesWritten);
+
+static NtWow64QueryInformationProcess64_t NtWow64QueryInformationProcess64Ptr()
+{
+    static auto fn = (NtWow64QueryInformationProcess64_t)GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtWow64QueryInformationProcess64");
+    return fn;
+}
+
+static NtWow64ReadVirtualMemory64_t NtWow64ReadVirtualMemory64Ptr()
+{
+    static auto fn = (NtWow64ReadVirtualMemory64_t)GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtWow64ReadVirtualMemory64");
+    return fn;
+}
+
+static NtWow64WriteVirtualMemory64_t NtWow64WriteVirtualMemory64Ptr()
+{
+    static auto fn = (NtWow64WriteVirtualMemory64_t)GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtWow64WriteVirtualMemory64");
+    return fn;
+}
+
+struct PROCESS_BASIC_INFORMATION64
+{
+    NTSTATUS ExitStatus;
+    ULONG64 PebBaseAddress;
+    ULONG64 AffinityMask;
+    LONG BasePriority;
+    ULONG64 UniqueProcessId;
+    ULONG64 InheritedFromUniqueProcessId;
+};
+#endif
+
+template<typename T>
+static bool ReadRemoteMemoryT(HANDLE hProcess, ULONG64 address, T* data)
+{
+#ifdef _WIN64
+    SIZE_T bytesRead = 0;
+    return NT_SUCCESS(NtReadVirtualMemory(hProcess, (void*)address, data, sizeof(T), &bytesRead)) && bytesRead == sizeof(T);
+#else
+    if(address <= static_cast<ULONG64>(static_cast<ULONG_PTR>(-1)))
+    {
+        SIZE_T bytesRead = 0;
+        if(NT_SUCCESS(NtReadVirtualMemory(hProcess, (void*)(ULONG_PTR)address, data, sizeof(T), &bytesRead)) && bytesRead == sizeof(T))
+            return true;
+    }
+    if(auto fn = NtWow64ReadVirtualMemory64Ptr())
+    {
+        ULONG64 bytesRead = 0;
+        return NT_SUCCESS(fn(hProcess, address, data, sizeof(T), &bytesRead)) && bytesRead == sizeof(T);
+    }
+    return false;
+#endif
+}
+
+template<typename T>
+static bool WriteRemoteMemoryT(HANDLE hProcess, ULONG64 address, const T* data)
+{
+#ifdef _WIN64
+    SIZE_T bytesWritten = 0;
+    return NT_SUCCESS(NtWriteVirtualMemory(hProcess, (void*)address, (void*)data, sizeof(T), &bytesWritten)) && bytesWritten == sizeof(T);
+#else
+    if(address <= static_cast<ULONG64>(static_cast<ULONG_PTR>(-1)))
+    {
+        SIZE_T bytesWritten = 0;
+        if(NT_SUCCESS(NtWriteVirtualMemory(hProcess, (void*)(ULONG_PTR)address, (void*)data, sizeof(T), &bytesWritten)) && bytesWritten == sizeof(T))
+            return true;
+    }
+    if(auto fn = NtWow64WriteVirtualMemory64Ptr())
+    {
+        ULONG64 bytesWritten = 0;
+        return NT_SUCCESS(fn(hProcess, address, (void*)data, sizeof(T), &bytesWritten)) && bytesWritten == sizeof(T);
+    }
+    return false;
+#endif
+}
+
+static bool HideNativePeb(HANDLE hProcess)
+{
+    PROCESS_BASIC_INFORMATION pbi = {};
+    ULONG returnLength = 0;
+    if(!NT_SUCCESS(NtQueryInformationProcess(hProcess, ProcessBasicInformation, &pbi, sizeof(pbi), &returnLength)) || !pbi.PebBaseAddress)
+        return false;
+
+    PEB peb = {};
+    if(!ReadRemoteMemoryT(hProcess, ULONG64(pbi.PebBaseAddress), &peb))
+        return false;
+
+    peb.BeingDebugged = FALSE;
+    peb.NtGlobalFlag &= ~0x70;
+
+    if(!WriteRemoteMemoryT(hProcess, ULONG64(pbi.PebBaseAddress), &peb))
+        return false;
+
+    if(peb.ProcessHeap)
+    {
+        DWORD heapFlags = 0;
+        DWORD heapForceFlags = 0;
+        const auto heapFlagsAddress = ULONG64(peb.ProcessHeap) + GetHeapFlagsOffset(sizeof(void*) == 8);
+        const auto heapForceFlagsAddress = ULONG64(peb.ProcessHeap) + GetHeapForceFlagsOffset(sizeof(void*) == 8);
+        if(!ReadRemoteMemoryT(hProcess, heapFlagsAddress, &heapFlags) || !ReadRemoteMemoryT(hProcess, heapForceFlagsAddress, &heapForceFlags))
+            return false;
+        heapFlags &= HEAP_GROWABLE;
+        heapForceFlags = 0;
+        if(!WriteRemoteMemoryT(hProcess, heapFlagsAddress, &heapFlags) || !WriteRemoteMemoryT(hProcess, heapForceFlagsAddress, &heapForceFlags))
+            return false;
+    }
+
+    return true;
+}
+
+#ifdef _WIN64
+static bool HideWow64Peb32(HANDLE hProcess)
+{
+    ULONG_PTR wow64Peb = 0;
+    ULONG returnLength = 0;
+    if(!NT_SUCCESS(NtQueryInformationProcess(hProcess, ProcessWow64Information, &wow64Peb, sizeof(wow64Peb), &returnLength)) || !wow64Peb)
+        return true;
+
+    PEB32_PARTIAL peb32 = {};
+    if(!ReadRemoteMemoryT(hProcess, wow64Peb, &peb32))
+        return false;
+
+    peb32.BeingDebugged = FALSE;
+    peb32.NtGlobalFlag &= ~0x70;
+
+    if(!WriteRemoteMemoryT(hProcess, wow64Peb, &peb32))
+        return false;
+
+    if(peb32.ProcessHeap)
+    {
+        DWORD heapFlags = 0;
+        DWORD heapForceFlags = 0;
+        const auto heapFlagsAddress = ULONG64(peb32.ProcessHeap) + GetHeapFlagsOffset(false);
+        const auto heapForceFlagsAddress = ULONG64(peb32.ProcessHeap) + GetHeapForceFlagsOffset(false);
+        if(!ReadRemoteMemoryT(hProcess, heapFlagsAddress, &heapFlags) || !ReadRemoteMemoryT(hProcess, heapForceFlagsAddress, &heapForceFlags))
+            return false;
+        heapFlags &= HEAP_GROWABLE;
+        heapForceFlags = 0;
+        if(!WriteRemoteMemoryT(hProcess, heapFlagsAddress, &heapFlags) || !WriteRemoteMemoryT(hProcess, heapForceFlagsAddress, &heapForceFlags))
+            return false;
+    }
+
+    return true;
+}
+#else
+static bool HideWow64Peb64(HANDLE hProcess)
+{
+    ULONG_PTR wow64Peb = 0;
+    ULONG returnLength = 0;
+    if(!NT_SUCCESS(NtQueryInformationProcess(hProcess, ProcessWow64Information, &wow64Peb, sizeof(wow64Peb), &returnLength)) || !wow64Peb)
+        return true;
+
+    auto query64 = NtWow64QueryInformationProcess64Ptr();
+    if(!query64)
+        return false;
+
+    PROCESS_BASIC_INFORMATION64 pbi64 = {};
+    ULONG returnLength64 = 0;
+    if(!NT_SUCCESS(query64(hProcess, ProcessBasicInformation, &pbi64, sizeof(pbi64), &returnLength64)) || !pbi64.PebBaseAddress)
+        return false;
+
+    PEB64_PARTIAL peb64 = {};
+    if(!ReadRemoteMemoryT(hProcess, pbi64.PebBaseAddress, &peb64))
+        return false;
+
+    peb64.BeingDebugged = FALSE;
+    peb64.NtGlobalFlag &= ~0x70;
+
+    if(!WriteRemoteMemoryT(hProcess, pbi64.PebBaseAddress, &peb64))
+        return false;
+
+    if(peb64.ProcessHeap)
+    {
+        DWORD heapFlags = 0;
+        DWORD heapForceFlags = 0;
+        const auto heapFlagsAddress = peb64.ProcessHeap + GetHeapFlagsOffset(true);
+        const auto heapForceFlagsAddress = peb64.ProcessHeap + GetHeapForceFlagsOffset(true);
+        if(!ReadRemoteMemoryT(hProcess, heapFlagsAddress, &heapFlags) || !ReadRemoteMemoryT(hProcess, heapForceFlagsAddress, &heapForceFlags))
+            return false;
+        heapFlags &= HEAP_GROWABLE;
+        heapForceFlags = 0;
+        if(!WriteRemoteMemoryT(hProcess, heapFlagsAddress, &heapFlags) || !WriteRemoteMemoryT(hProcess, heapForceFlagsAddress, &heapForceFlags))
+            return false;
+    }
+
+    return true;
+}
+#endif
+
+static bool HideDebuggerPebOnly(HANDLE hProcess)
+{
+    if(!hProcess)
+        return false;
+
+    if(!HideNativePeb(hProcess))
+        return false;
+
+#ifdef _WIN64
+    if(!HideWow64Peb32(hProcess))
+        return false;
+#else
+    if(!HideWow64Peb64(hProcess))
+        return false;
+#endif
+
+    return true;
+}
 
 bool cbInstrChd(int argc, char* argv[])
 {
-    if(IsArgumentsLessThan(argc, 2))
-        return false;
+    String directory;
+    if(argc < 2)
+    {
+        directory = szProgramDir;
+    }
+    else
+    {
+        directory = argv[1];
+    }
     if(!DirExists(argv[1]))
     {
-        dputs(QT_TRANSLATE_NOOP("DBG", "Directory doesn't exist"));
+        dprintf(QT_TRANSLATE_NOOP("DBG", "Directory '%s' doesn't exist\n"), directory.c_str());
         return false;
     }
-    SetCurrentDirectoryW(StringUtils::Utf8ToUtf16(argv[1]).c_str());
+    SetCurrentDirectoryW(StringUtils::Utf8ToUtf16(directory).c_str());
     dputs(QT_TRANSLATE_NOOP("DBG", "Current directory changed!"));
     return true;
 }
@@ -41,7 +352,7 @@ bool cbInstrZzz(int argc, char* argv[])
 
 bool cbDebugHide(int argc, char* argv[])
 {
-    if(HideDebugger(fdProcessInfo->hProcess, UE_HIDE_PEBONLY))
+    if(HideDebuggerPebOnly(fdProcessInfo->hProcess))
         dputs(QT_TRANSLATE_NOOP("DBG", "Debugger hidden"));
     else
         dputs(QT_TRANSLATE_NOOP("DBG", "Something went wrong"));
@@ -54,7 +365,7 @@ static duint DLLNameMem;
 static duint ASMAddr;
 static TITAN_ENGINE_CONTEXT_t backupctx = { 0 };
 
-static void cbDebugLoadLibBPX()
+void cbDebugLoadLibBPX()
 {
     HANDLE LoadLibThread = ThreadGetHandle((DWORD)LoadLibThreadID);
 #ifdef _WIN64
@@ -69,7 +380,7 @@ static void cbDebugLoadLibBPX()
     MemFreeRemote(ASMAddr);
     ThreadResumeAll();
     //update GUI
-    DebugUpdateGuiSetStateAsync(GetContextDataEx(hActiveThread, UE_CIP), true);
+    DebugUpdateGuiSetStateAsync(GetContextDataEx(hActiveThread, UE_CIP), paused);
     //lock
     lock(WAITID_RUN);
     dbgsetforeground();
@@ -86,69 +397,78 @@ bool cbDebugLoadLib(int argc, char* argv[])
         return false;
     }
 
+#ifdef _WIN64
+    unsigned char loader[] =
+    {
+        0x48, 0xB9, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, //movabs rcx, DLLNameAddr
+        0x48, 0xB8, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, //movabs rax, p_LoadLibraryW
+        0xFF, 0xD0, //call rax
+        0x90 //nop
+    };
+#else
+    unsigned char loader[] =
+    {
+        0x68, 0xFF, 0xFF, 0xFF, 0xFF, //push DLLNameMem
+        0xB8, 0xFF, 0xFF, 0xFF, 0xFF, //mov eax, p_LoadLibraryW
+        0xFF, 0xD0, //call eax
+        0x90 //nop
+    };
+#endif //_WIN64
+    auto DLLNameOffset = ArchValue(1, 2), LoadLibraryOffset = ArchValue(6, 12);
+
     LoadLibThreadID = fdProcessInfo->dwThreadId;
     HANDLE LoadLibThread = ThreadGetHandle((DWORD)LoadLibThreadID);
 
-    DLLNameMem = MemAllocRemote(0, strlen(argv[1]) + 1);
-    ASMAddr = MemAllocRemote(0, 0x1000);
+    auto DLLNameW = StringUtils::Utf8ToUtf16(argv[1]);
+    auto DLLNameSize = (DLLNameW.length() + 1) * 2;
 
-    if(!DLLNameMem || !ASMAddr)
+    duint p_LoadLibraryW = 0;
+    if(!valfromstring("kernel32:LoadLibraryW", &p_LoadLibraryW, false))
+    {
+        dputs(QT_TRANSLATE_NOOP("DBG", "Error: couldn't get kernel32:LoadLibraryW"));
+        return false;
+    }
+
+    ASMAddr = MemAllocRemote(0, sizeof(loader));
+    DLLNameMem = MemAllocRemote(0, DLLNameSize);
+    if(!ASMAddr || !DLLNameMem)
     {
         dputs(QT_TRANSLATE_NOOP("DBG", "Error: couldn't allocate memory in debuggee"));
         return false;
     }
 
-    if(!MemWrite(DLLNameMem, argv[1], strlen(argv[1])))
+    // Set addresses in the loader
+    memcpy(loader + DLLNameOffset, &DLLNameMem, sizeof(duint));
+    memcpy(loader + LoadLibraryOffset, &p_LoadLibraryW, sizeof(duint));
+
+    if(!MemWrite(ASMAddr, loader, sizeof(loader)) || !MemWrite(DLLNameMem, DLLNameW.c_str(), DLLNameSize))
     {
+        MemFreeRemote(ASMAddr);
         dputs(QT_TRANSLATE_NOOP("DBG", "Error: couldn't write process memory"));
         return false;
     }
 
-    int size = 0;
-    int counter = 0;
-    duint LoadLibraryA = 0;
-    char command[50] = "";
-    char error[MAX_ERROR_SIZE] = "";
-
-    GetFullContextDataEx(LoadLibThread, &backupctx);
-
-    if(!valfromstring("kernel32:LoadLibraryA", &LoadLibraryA, false))
+    if(!SetBPX(ASMAddr + sizeof(loader) - 1, UE_SINGLESHOOT | UE_BREAKPOINT_TYPE_INT3, cbDebugLoadLibBPX))
     {
-        dputs(QT_TRANSLATE_NOOP("DBG", "Error: couldn't get kernel32:LoadLibraryA"));
+        MemFreeRemote(ASMAddr);
+        dputs(QT_TRANSLATE_NOOP("DBG", "Error: couldn't SetBPX"));
         return false;
     }
 
-    // Arch specific asm code
-#ifdef _WIN64
-    sprintf_s(command, "mov rcx, %p", DLLNameMem);
-#else
-    sprintf_s(command, "push %p", DLLNameMem);
-#endif // _WIN64
-
-    assembleat(ASMAddr, command, &size, error, true);
-    counter += size;
-
-#ifdef _WIN64
-    sprintf_s(command, "mov rax, %p", LoadLibraryA);
-    assembleat(ASMAddr + counter, command, &size, error, true);
-    counter += size;
-    sprintf_s(command, "call rax");
-#else
-    sprintf_s(command, "call %p", LoadLibraryA);
-#endif // _WIN64
-
-    assembleat(ASMAddr + counter, command, &size, error, true);
-    counter += size;
-
-    SetContextDataEx(LoadLibThread, UE_CIP, ASMAddr);
-    auto ok = SetBPX(ASMAddr + counter, UE_SINGLESHOOT | UE_BREAKPOINT_TYPE_INT3, (void*)cbDebugLoadLibBPX);
-
     ThreadSuspendAll();
+    GetFullContextDataEx(LoadLibThread, &backupctx);
+    SetContextDataEx(LoadLibThread, UE_CIP, ASMAddr);
+#ifdef _WIN64
+    // Allocate shadow space + align
+    SetContextDataEx(LoadLibThread, UE_CSP, (backupctx.csp - 32) & ~0xF);
+#else
+    SetContextDataEx(LoadLibThread, UE_CSP, backupctx.csp & ~0xF);
+#endif // _WIN64
     ResumeThread(LoadLibThread);
 
     unlock(WAITID_RUN);
 
-    return ok;
+    return true;
 }
 
 static void cbDebugFreeLibBPX()
@@ -165,7 +485,7 @@ static void cbDebugFreeLibBPX()
     MemFreeRemote(ASMAddr);
     ThreadResumeAll();
     //update GUI
-    DebugUpdateGuiSetStateAsync(GetContextDataEx(hActiveThread, UE_CIP), true);
+    DebugUpdateGuiSetStateAsync(GetContextDataEx(hActiveThread, UE_CIP), paused);
     //lock
     lock(WAITID_RUN);
     dbgsetforeground();
@@ -186,61 +506,65 @@ bool cbDebugFreeLib(int argc, char* argv[])
         return false;
     }
 
+    unsigned char loader[] =
+#ifdef _WIN64
+    {
+        0x48, 0xB9, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, //movabs rcx, ModuleBase
+        0x48, 0xB8, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, //movabs rax, p_FreeLibrary
+        0xFF, 0xD0, //call rax
+        0x90 //nop
+    };
+#else
+        {
+            0x68, 0xFF, 0xFF, 0xFF, 0xFF, //push ModuleBase
+            0xB8, 0xFF, 0xFF, 0xFF, 0xFF, //mov eax, p_FreeLibrary
+            0xFF, 0xD0, //call eax
+            0x90 //nop
+        };
+#endif //_WIN64
+    auto ModuleBaseOffset = ArchValue(1, 2), FreeLibraryOffset = ArchValue(6, 12);
+
     FreeLibThreadID = fdProcessInfo->dwThreadId;
     HANDLE UnLoadLibThread = ThreadGetHandle((DWORD)FreeLibThreadID);
 
-    ASMAddr = MemAllocRemote(0, 0x1000);
+    duint p_FreeLibrary = 0;
+    if(!valfromstring("kernel32:FreeLibrary", &p_FreeLibrary, false))
+    {
+        dputs(QT_TRANSLATE_NOOP("DBG", "Error: couldn't get kernel32:FreeLibrary"));
+        return false;
+    }
+
+    ASMAddr = MemAllocRemote(0, sizeof(loader));
     if(!ASMAddr)
     {
         dputs(QT_TRANSLATE_NOOP("DBG", "Error: couldn't allocate memory in debuggee"));
         return false;
     }
 
-    int size = 0;
-    int counter = 0;
-    duint FreeLibrary = 0;
-    char command[50] = "";
-    char error[MAX_ERROR_SIZE] = "";
+    // Set addresses in the loader
+    memcpy(loader + ModuleBaseOffset, &base, sizeof(duint));
+    memcpy(loader + FreeLibraryOffset, &p_FreeLibrary, sizeof(duint));
 
-    GetFullContextDataEx(UnLoadLibThread, &backupctx);
-
-    if(!valfromstring("kernel32:FreeLibrary", &FreeLibrary, false))
+    if(!MemWrite(ASMAddr, loader, sizeof(loader)))
     {
-        dputs(QT_TRANSLATE_NOOP("DBG", "Error: couldn't get kernel32:FreeLibrary"));
+        MemFreeRemote(ASMAddr);
+        dputs(QT_TRANSLATE_NOOP("DBG", "Error: couldn't write process memory"));
         return false;
     }
 
-    // Arch specific asm code
-#ifdef _WIN64
-    sprintf_s(command, "mov rcx, %p", base);
-#else
-    sprintf_s(command, "push %p", base);
-#endif // _WIN64
-
-    assembleat(ASMAddr, command, &size, error, true);
-    counter += size;
-
-#ifdef _WIN64
-    sprintf_s(command, "mov rax, %p", FreeLibrary);
-    assembleat(ASMAddr + counter, command, &size, error, true);
-    counter += size;
-    sprintf_s(command, "call rax");
-#else
-    sprintf_s(command, "call %p", FreeLibrary);
-#endif // _WIN64
-
-    assembleat(ASMAddr + counter, command, &size, error, true);
-    counter += size;
-
-    SetContextDataEx(UnLoadLibThread, UE_CIP, ASMAddr);
-    auto ok = SetBPX(ASMAddr + counter, UE_SINGLESHOOT | UE_BREAKPOINT_TYPE_INT3, (void*)cbDebugFreeLibBPX);
+    if(!SetBPX(ASMAddr + sizeof(loader) - 1, UE_SINGLESHOOT | UE_BREAKPOINT_TYPE_INT3, cbDebugFreeLibBPX))
+    {
+        MemFreeRemote(ASMAddr);
+        dputs(QT_TRANSLATE_NOOP("DBG", "Error: couldn't SetBPX"));
+        return false;
+    }
 
     ThreadSuspendAll();
+    GetFullContextDataEx(UnLoadLibThread, &backupctx);
+    SetContextDataEx(UnLoadLibThread, UE_CIP, ASMAddr);
     ResumeThread(UnLoadLibThread);
-
     unlock(WAITID_RUN);
-
-    return ok;
+    return true;
 }
 
 bool cbInstrAssemble(int argc, char* argv[])
@@ -263,10 +587,11 @@ bool cbInstrAssemble(int argc, char* argv[])
         fillnop = true;
     char error[MAX_ERROR_SIZE] = "";
     int size = 0;
-    if(!assembleat(addr, argv[2], &size, error, fillnop))
+    auto asmFormat = stringformatinline(argv[2]);
+    if(!assembleat(addr, asmFormat.c_str(), &size, error, fillnop))
     {
         varset("$result", size, false);
-        dprintf(QT_TRANSLATE_NOOP("DBG", "Failed to assemble \"%s\" (%s)\n"), argv[2], error);
+        dprintf(QT_TRANSLATE_NOOP("DBG", "Failed to assemble \"%s\" (%s)\n"), asmFormat.c_str(), error);
         return false;
     }
     varset("$result", size, false);
@@ -284,19 +609,18 @@ bool cbInstrGpa(int argc, char* argv[])
     else
         sprintf_s(newcmd, "%s", argv[1]);
     duint result = 0;
-    if(!valfromstring(newcmd, &result, false))
-        return false;
+    (void)valfromstring(newcmd, &result);
     varset("$RESULT", result, false);
     return true;
 }
 
 bool cbDebugSetJIT(int argc, char* argv[])
 {
-    arch actual_arch = invalid;
-    char* jit_debugger_cmd = "";
+    arch actual_arch = notfound;
+    const char* jit_debugger_cmd = "";
     Memory<char*> oldjit(MAX_SETTING_SIZE + 1);
     char path[JIT_ENTRY_DEF_SIZE];
-    if(!IsProcessElevated())
+    if(!BridgeIsProcessElevated())
     {
         dputs(QT_TRANSLATE_NOOP("DBG", "Error run the debugger as Admin to setjit\n"));
         return false;
@@ -317,7 +641,7 @@ bool cbDebugSetJIT(int argc, char* argv[])
         if(!_strcmpi(argv[1], "old"))
         {
             jit_debugger_cmd = oldjit();
-            if(!BridgeSettingGet("JIT", "Old", jit_debugger_cmd))
+            if(!BridgeSettingGet("JIT", "Old", oldjit()))
             {
                 dputs(QT_TRANSLATE_NOOP("DBG", "Error there is no old JIT entry stored."));
                 return false;
@@ -358,7 +682,7 @@ bool cbDebugSetJIT(int argc, char* argv[])
         {
             jit_debugger_cmd = oldjit();
 
-            if(!BridgeSettingGet("JIT", "Old", jit_debugger_cmd))
+            if(!BridgeSettingGet("JIT", "Old", oldjit()))
             {
                 dputs(QT_TRANSLATE_NOOP("DBG", "Error there is no old JIT entry stored."));
                 return false;
@@ -446,7 +770,7 @@ bool cbDebugGetJIT(int argc, char* argv[])
         {
             if(!BridgeSettingGet("JIT", "Old", oldjit()))
             {
-                dputs(QT_TRANSLATE_NOOP("DBG", "Error: there is not an OLD JIT entry stored yet."));
+                dputs(QT_TRANSLATE_NOOP("DBG", "Error there is no old JIT entry stored."));
                 return false;
             }
             else
@@ -483,7 +807,7 @@ bool cbDebugGetJIT(int argc, char* argv[])
 bool cbDebugGetJITAuto(int argc, char* argv[])
 {
     bool jit_auto = false;
-    arch actual_arch = invalid;
+    arch actual_arch = notfound;
 
     if(argc == 1)
     {
@@ -517,7 +841,7 @@ bool cbDebugGetJITAuto(int argc, char* argv[])
     }
     else
     {
-        dputs(QT_TRANSLATE_NOOP("DBG", "Unknown JIT auto entry type. Use x64 or x32 as parameter"));
+        dputs(QT_TRANSLATE_NOOP("DBG", "Unknown JIT auto entry type. Use x64 or x32 as parameter."));
     }
 
     dprintf(QT_TRANSLATE_NOOP("DBG", "JIT auto %s: %s\n"), (actual_arch == x64) ? "x64" : "x32", jit_auto ? "ON" : "OFF");
@@ -529,7 +853,7 @@ bool cbDebugSetJITAuto(int argc, char* argv[])
 {
     arch actual_arch;
     bool set_jit_auto;
-    if(!IsProcessElevated())
+    if(!BridgeIsProcessElevated())
     {
         dputs(QT_TRANSLATE_NOOP("DBG", "Error run the debugger as Admin to setjitauto\n"));
         return false;
@@ -571,7 +895,7 @@ bool cbDebugSetJITAuto(int argc, char* argv[])
             actual_arch = x32;
         else
         {
-            dputs(QT_TRANSLATE_NOOP("DBG", "Unknown JIT auto entry type. Use x64 or x32 as parameter"));
+            dputs(QT_TRANSLATE_NOOP("DBG", "Unknown JIT auto entry type. Use x64 or x32 as parameter."));
             return false;
         }
 
@@ -614,7 +938,7 @@ bool cbDebugGetCmdline(int argc, char* argv[])
     char* cmd_line;
     cmdline_error_t cmdline_error = { (cmdline_error_type_t)0, 0 };
 
-    if(!dbggetcmdline(&cmd_line, &cmdline_error))
+    if(!dbggetcmdline(&cmd_line, &cmdline_error, fdProcessInfo->hProcess))
     {
         showcommandlineerror(&cmdline_error);
         return false;
@@ -662,7 +986,12 @@ bool cbInstrMnemonichelp(int argc, char* argv[])
     else
     {
         auto padding = "================================================================";
-        auto logText = StringUtils::sprintf("%s%s%s\n", padding, description.c_str(), padding);
+        String logText = padding;
+        logText += '\n';
+        logText += description;
+        logText += '\n';
+        logText += padding;
+        logText += '\n';
         GuiAddLogMessage(logText.c_str());
     }
     return true;

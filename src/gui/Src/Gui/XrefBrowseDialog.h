@@ -1,7 +1,7 @@
-#ifndef XREFBROWSEDIALOG_H
-#define XREFBROWSEDIALOG_H
+#pragma once
 
 #include "Bridge.h"
+#include "ActionHelpers.h"
 #include <QDialog>
 #include <QListWidgetItem>
 
@@ -10,14 +10,15 @@ namespace Ui
     class XrefBrowseDialog;
 }
 
-class XrefBrowseDialog : public QDialog
+class XrefBrowseDialog : public QDialog, public ActionHelper<XrefBrowseDialog>
 {
     Q_OBJECT
 
 public:
     explicit XrefBrowseDialog(QWidget* parent);
     ~XrefBrowseDialog();
-    void setup(duint address, QString command = "disasm");
+    using GotoFunction = std::function<void(duint)>;
+    void setup(duint address, GotoFunction gotoFunction);
 
 private slots:
     void on_listWidget_itemDoubleClicked(QListWidgetItem* item);
@@ -52,14 +53,11 @@ private:
 
     void changeAddress(duint address);
     void setupContextMenu();
+    static QString GetFunctionSymbol(duint addr);
 
     XREF_INFO mXrefInfo;
     duint mAddress;
     int mPrevSelectionSize;
-    QString mCommand;
     MenuBuilder* mMenu;
-
-#include "ActionHelpers.h"
+    GotoFunction mGotoFunction;
 };
-
-#endif // XREFBROWSEDIALOG_H

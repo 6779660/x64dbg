@@ -2,7 +2,13 @@
 
 #include "command.h"
 
-bool cbDebugRunInternal(int argc, char* argv[]);
+enum HistoryAction
+{
+    history_clear,
+    history_record,
+};
+
+bool cbDebugRunInternal(int argc, char* argv[], HistoryAction history);
 bool cbDebugInit(int argc, char* argv[]);
 bool cbDebugStop(int argc, char* argv[]);
 bool cbDebugAttach(int argc, char* argv[]);
@@ -18,9 +24,9 @@ bool cbDebugseStepInto(int argc, char* argv[]);
 bool cbDebugStepOver(int argc, char* argv[]);
 bool cbDebugeStepOver(int argc, char* argv[]);
 bool cbDebugseStepOver(int argc, char* argv[]);
-bool cbDebugSingleStep(int argc, char* argv[]);
-bool cbDebugeSingleStep(int argc, char* argv[]);
 bool cbDebugStepOut(int argc, char* argv[]);
 bool cbDebugeStepOut(int argc, char* argv[]);
 bool cbDebugSkip(int argc, char* argv[]);
 bool cbInstrInstrUndo(int argc, char* argv[]);
+bool cbDebugStepUserInto(int argc, char* argv[]);
+bool cbDebugStepSystemInto(int argc, char* argv[]);

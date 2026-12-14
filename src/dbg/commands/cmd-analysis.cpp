@@ -1,6 +1,8 @@
+#include "ntdll/ntdll.h"
 #include "cmd-analysis.h"
 #include "linearanalysis.h"
 #include "memory.h"
+#include "module.h"
 #include "exceptiondirectoryanalysis.h"
 #include "controlflowanalysis.h"
 #include "analysis_nukem.h"
@@ -14,6 +16,7 @@
 #include "symbolinfo.h"
 #include "exception.h"
 #include "TraceRecord.h"
+#include "dbghelp_safe.h"
 
 bool cbInstrAnalyse(int argc, char* argv[])
 {
@@ -88,11 +91,18 @@ bool cbInstrAnalrecur(int argc, char* argv[])
     duint entry;
     if(!valfromstring(argv[1], &entry, false))
         return false;
-    duint size;
+
+    // Attempt to guess function entry point with module/symbol information
+    auto funcEntry = ModFunctionEntryGuessFromAddr(entry);
+    if(funcEntry != 0)
+        entry = funcEntry;
+
+    duint size = 0;
     auto base = MemFindBaseAddr(entry, &size);
     if(!base)
         return false;
-    RecursiveAnalysis analysis(base, size, entry, 0, true);
+
+    RecursiveAnalysis analysis(base, size, entry, true);
     analysis.Analyse();
     analysis.SetMarkers();
     return true;
@@ -141,7 +151,7 @@ bool cbInstrVirtualmod(int argc, char* argv[])
         return false;
     }
 
-    char modname[256] = "";
+    char modname[MAX_MODULE_SIZE] = "";
     if(ModNameFromAddr(base, modname, true))
         BpEnumAll(cbSetModuleBreakpoints, modname);
 
@@ -155,12 +165,12 @@ bool cbDebugDownloadSymbol(int argc, char* argv[])
     dputs(QT_TRANSLATE_NOOP("DBG", "This may take very long, depending on your network connection and data in the debug directory..."));
     Memory<char*> szDefaultStore(MAX_SETTING_SIZE + 1);
     const char* szSymbolStore = szDefaultStore();
-    if(!BridgeSettingGet("Symbols", "DefaultStore", szDefaultStore()))  //get default symbol store from settings
+    if(!BridgeSettingGet("Symbols", "DefaultStore", szDefaultStore())) //get default symbol store from settings
     {
         strcpy_s(szDefaultStore(), MAX_SETTING_SIZE, "https://msdl.microsoft.com/download/symbols");
         BridgeSettingSet("Symbols", "DefaultStore", szDefaultStore());
     }
-    if(argc < 2)  //no arguments
+    if(argc < 2) //no arguments
     {
         SymDownloadAllSymbols(szSymbolStore); //download symbols for all modules
         GuiSymbolRefreshCurrent();
@@ -174,46 +184,11 @@ bool cbDebugDownloadSymbol(int argc, char* argv[])
         dprintf(QT_TRANSLATE_NOOP("DBG", "Invalid module \"%s\"!\n"), argv[1]);
         return false;
     }
-    wchar_t wszModulePath[MAX_PATH] = L"";
-    if(!GetModuleFileNameExW(fdProcessInfo->hProcess, (HMODULE)modbase, wszModulePath, MAX_PATH))
-    {
-        dputs(QT_TRANSLATE_NOOP("DBG", "GetModuleFileNameExA failed!"));
-        return false;
-    }
-    wchar_t szOldSearchPath[MAX_PATH] = L"";
-    if(!SafeSymGetSearchPathW(fdProcessInfo->hProcess, szOldSearchPath, MAX_PATH))  //backup current search path
-    {
-        dputs(QT_TRANSLATE_NOOP("DBG", "SymGetSearchPath failed!"));
-        return false;
-    }
-    char szServerSearchPath[MAX_PATH * 2] = "";
     if(argc > 2)
         szSymbolStore = argv[2];
-    sprintf_s(szServerSearchPath, "SRV*%s*%s", szSymbolCachePath, szSymbolStore);
-    if(!SafeSymSetSearchPathW(fdProcessInfo->hProcess, StringUtils::Utf8ToUtf16(szServerSearchPath).c_str()))  //set new search path
+    if(!SymDownloadSymbol(modbase, szSymbolStore))
     {
-        dputs(QT_TRANSLATE_NOOP("DBG", "SymSetSearchPath (1) failed!"));
-        return false;
-    }
-    if(!SafeSymUnloadModule64(fdProcessInfo->hProcess, (DWORD64)modbase))  //unload module
-    {
-        SafeSymSetSearchPathW(fdProcessInfo->hProcess, szOldSearchPath);
-        dputs(QT_TRANSLATE_NOOP("DBG", "SymUnloadModule64 failed!"));
-        return false;
-    }
-    auto symOptions = SafeSymGetOptions();
-    SafeSymSetOptions(symOptions & ~SYMOPT_IGNORE_CVREC);
-    if(!SymLoadModuleExW(fdProcessInfo->hProcess, 0, wszModulePath, 0, (DWORD64)modbase, 0, 0, 0))  //load module
-    {
-        dputs(QT_TRANSLATE_NOOP("DBG", "SymLoadModuleEx failed!"));
-        SafeSymSetOptions(symOptions);
-        SafeSymSetSearchPathW(fdProcessInfo->hProcess, szOldSearchPath);
-        return false;
-    }
-    SafeSymSetOptions(symOptions);
-    if(!SafeSymSetSearchPathW(fdProcessInfo->hProcess, szOldSearchPath))
-    {
-        dputs(QT_TRANSLATE_NOOP("DBG", "SymSetSearchPathW (2) failed!"));
+        dputs(QT_TRANSLATE_NOOP("DBG", "Symbol download failed... See symbol log for more information"));
         return false;
     }
     GuiSymbolRefreshCurrent();
@@ -221,37 +196,95 @@ bool cbDebugDownloadSymbol(int argc, char* argv[])
     return true;
 }
 
+bool cbDebugLoadSymbol(int argc, char* argv[])
+{
+    if(IsArgumentsLessThan(argc, 3))
+        return false;
+    //get some module information
+    duint modbase = ModBaseFromName(argv[1]);
+    if(!modbase)
+    {
+        dprintf(QT_TRANSLATE_NOOP("DBG", "Invalid module \"%s\"!\n"), argv[1]);
+        return false;
+    }
+    auto pdbFile = argv[2];
+    if(!FileExists(pdbFile))
+    {
+        dputs(QT_TRANSLATE_NOOP("DBG", "File does not exist!"));
+        return false;
+    }
+    bool forceLoad = argc > 3 && DbgEval(argv[3]);
+    EXCLUSIVE_ACQUIRE(LockModules);
+    auto info = ModInfoFromAddr(modbase);
+    if(!info)
+    {
+        // TODO: this really isn't supposed to happen, but could if the module is suddenly unloaded
+        dputs("module not found...");
+        return false;
+    }
+
+    // trigger a symbol load
+    if(!info->loadSymbols(pdbFile, forceLoad))
+    {
+        dputs(QT_TRANSLATE_NOOP("DBG", "Symbol load failed... See symbol log for more information"));
+        return false;
+    }
+    GuiSymbolRefreshCurrent();
+    dputs(QT_TRANSLATE_NOOP("DBG", "Done! See symbol log for more information"));
+    return true;
+}
+
+bool cbDebugUnloadSymbol(int argc, char* argv[])
+{
+    if(IsArgumentsLessThan(argc, 2))
+        return false;
+    //get some module information
+    duint modbase = ModBaseFromName(argv[1]);
+    if(!modbase)
+    {
+        dprintf(QT_TRANSLATE_NOOP("DBG", "Invalid module \"%s\"!\n"), argv[1]);
+        return false;
+    }
+    EXCLUSIVE_ACQUIRE(LockModules);
+    auto info = ModInfoFromAddr(modbase);
+    if(!info)
+    {
+        // TODO: this really isn't supposed to happen, but could if the module is suddenly unloaded
+        dputs("module not found...");
+        return false;
+    }
+    info->unloadSymbols();
+    GuiRepaintTableView();
+    dputs(QT_TRANSLATE_NOOP("DBG", "Done!"));
+    return true;
+}
+
 bool cbInstrImageinfo(int argc, char* argv[])
 {
-    duint mod;
-    SHARED_ACQUIRE(LockModules);
-    MODINFO* info;
     duint address;
     if(argc < 2)
         address = GetContextDataEx(hActiveThread, UE_CIP);
-    else
+    else if(!valfromstring(argv[1], &address))
     {
-        if(!valfromstring(argv[1], &address))
+        dputs(QT_TRANSLATE_NOOP("DBG", "Invalid argument"));
+        return false;
+    }
+    duint c, dllc, mod;
+    {
+        SHARED_ACQUIRE(LockModules);
+        auto modinfo = ModInfoFromAddr(address);
+        if(!modinfo)
         {
             dputs(QT_TRANSLATE_NOOP("DBG", "Invalid argument"));
             return false;
         }
+        if(auto headers = modinfo->headers)
+        {
+            c = headers->FileHeader.Characteristics;
+            dllc = headers->OptionalHeader.DllCharacteristics;
+        }
+        mod = modinfo->base;
     }
-    mod = MemFindBaseAddr(address, nullptr);
-    if(mod == 0)
-    {
-        dputs(QT_TRANSLATE_NOOP("DBG", "Invalid argument"));
-        return false;
-    }
-    info = ModInfoFromAddr(mod);
-    if(info == nullptr)
-    {
-        dputs(QT_TRANSLATE_NOOP("DBG", "Invalid argument"));
-        return false;
-    }
-    auto c = GetPE32DataFromMappedFile(info->fileMapVA, 0, UE_CHARACTERISTICS);
-    auto dllc = GetPE32DataFromMappedFile(info->fileMapVA, 0, UE_DLLCHARACTERISTICS);
-    SHARED_RELEASE();
 
     auto pFlag = [](ULONG_PTR value, ULONG_PTR flag, const char* name)
     {
@@ -354,11 +387,7 @@ static void printExhandlers(const char* name, const std::vector<duint> & entries
     dprintf("%s:\n", name);
     for(auto entry : entries)
     {
-        auto symbolic = SymGetSymbolicName(entry);
-        if(symbolic.length())
-            dprintf_untranslated("%p %s\n", entry, symbolic.c_str());
-        else
-            dprintf_untranslated("%p\n", entry);
+        dputs_untranslated(SymGetSymbolicName(entry).c_str());
     }
 }
 
@@ -386,59 +415,70 @@ bool cbInstrExhandlers(int argc, char* argv[])
     else
         dputs(QT_TRANSLATE_NOOP("DBG", "Failed to get VEH (loaded symbols for ntdll.dll?)"));
 
-    if(ExHandlerGetInfo(EX_HANDLER_VCH, entries))
-        printExhandlers("VectoredContinueHandler (VCH)", entries);
-    else
-        dputs(QT_TRANSLATE_NOOP("DBG", "Failed to get VCH (loaded symbols for ntdll.dll?)"));
+    if(IsVistaOrLater())
+    {
+        if(ExHandlerGetInfo(EX_HANDLER_VCH, entries))
+            printExhandlers("VectoredContinueHandler (VCH)", entries);
+        else
+            dputs(QT_TRANSLATE_NOOP("DBG", "Failed to get VCH (loaded symbols for ntdll.dll?)"));
+    }
 
     if(ExHandlerGetInfo(EX_HANDLER_UNHANDLED, entries))
         printExhandlers("UnhandledExceptionFilter", entries);
-    else
+    else if(IsVistaOrLater())
         dputs(QT_TRANSLATE_NOOP("DBG", "Failed to get UnhandledExceptionFilter (loaded symbols for kernelbase.dll?)"));
+    else
+        dputs(QT_TRANSLATE_NOOP("DBG", "Failed to get UnhandledExceptionFilter (loaded symbols for kernel32.dll?)"));
     return true;
 }
 
 bool cbInstrExinfo(int argc, char* argv[])
 {
+    const unsigned int MASK_FACILITY_VISUALCPP = 0x006D0000;
     auto info = getLastExceptionInfo();
     const auto & record = info.ExceptionRecord;
     dputs_untranslated("EXCEPTION_DEBUG_INFO:");
     dprintf_untranslated("           dwFirstChance: %X\n", info.dwFirstChance);
     auto exceptionName = ExceptionCodeToName(record.ExceptionCode);
-    if(!exceptionName.size())    //if no exception was found, try the error codes (RPC_S_*)
+    if(!exceptionName.size()) //if no exception was found, try the error codes (RPC_S_*)
         exceptionName = ErrorCodeToName(record.ExceptionCode);
     if(exceptionName.size())
         dprintf_untranslated("           ExceptionCode: %08X (%s)\n", record.ExceptionCode, exceptionName.c_str());
+    else if((record.ExceptionCode & MASK_FACILITY_VISUALCPP) == MASK_FACILITY_VISUALCPP)  //delayhlp.cpp
+    {
+        auto possibleError = record.ExceptionCode & 0xFFFF;
+        exceptionName = ErrorCodeToName(possibleError);
+        if(!exceptionName.empty())
+            exceptionName = StringUtils::sprintf(" (Visual C++ %s)", exceptionName.c_str());
+        dprintf_untranslated("           ExceptionCode: %08X%s\n", record.ExceptionCode, exceptionName.c_str());
+    }
     else
         dprintf_untranslated("           ExceptionCode: %08X\n", record.ExceptionCode);
     dprintf_untranslated("          ExceptionFlags: %08X\n", record.ExceptionFlags);
-    auto symbolic = SymGetSymbolicName(duint(record.ExceptionAddress));
-    if(symbolic.length())
-        dprintf_untranslated("        ExceptionAddress: %p %s\n", record.ExceptionAddress, symbolic.c_str());
-    else
-        dprintf_untranslated("        ExceptionAddress: %p\n", record.ExceptionAddress);
+    dprintf_untranslated("        ExceptionAddress: %s\n", SymGetSymbolicName(duint(record.ExceptionAddress)).c_str());
     dprintf_untranslated("        NumberParameters: %u\n", record.NumberParameters);
     if(record.NumberParameters)
         for(DWORD i = 0; i < record.NumberParameters; i++)
         {
-            symbolic = SymGetSymbolicName(duint(record.ExceptionInformation[i]));
-            if(symbolic.length())
-                dprintf_untranslated("ExceptionInformation[%02u]: %p %s", i, record.ExceptionInformation[i], symbolic.c_str());
-            else
-                dprintf_untranslated("ExceptionInformation[%02u]: %p", i, record.ExceptionInformation[i]);
-            if(record.ExceptionCode == EXCEPTION_ACCESS_VIOLATION)
+            dprintf_untranslated("ExceptionInformation[%02u]: %s", i, SymGetSymbolicName(duint(record.ExceptionInformation[i])).c_str());
+            //https://msdn.microsoft.com/en-us/library/windows/desktop/aa363082(v=vs.85).aspx
+            if(record.ExceptionCode == EXCEPTION_ACCESS_VIOLATION ||
+                    record.ExceptionCode == EXCEPTION_IN_PAGE_ERROR ||
+                    record.ExceptionCode == EXCEPTION_GUARD_PAGE)
             {
                 if(i == 0)
                 {
                     if(record.ExceptionInformation[i] == 0)
-                        dprintf_untranslated(" MEM READ");
+                        dprintf_untranslated(" Read");
                     else if(record.ExceptionInformation[i] == 1)
-                        dprintf_untranslated(" MEM WRITE");
+                        dprintf_untranslated(" Write");
                     else if(record.ExceptionInformation[i] == 8)
-                        dprintf_untranslated(" DEP VIOLATION");
+                        dprintf_untranslated(" DEP Violation");
                 }
                 else if(i == 1)
                     dprintf_untranslated(" Inaccessible Address");
+                else if(record.ExceptionCode == EXCEPTION_IN_PAGE_ERROR && i == 2)
+                    dprintf_untranslated(" %s", ExceptionCodeToName((unsigned int)record.ExceptionInformation[i]).c_str());
             }
             dprintf_untranslated("\n");
         }
@@ -452,6 +492,6 @@ bool cbInstrTraceexecute(int argc, char* argv[])
     duint addr;
     if(!valfromstring(argv[1], &addr, false))
         return false;
-    _dbg_dbgtraceexecute(addr);
+    dbgtraceexecute(addr);
     return true;
 }

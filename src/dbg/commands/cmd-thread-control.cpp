@@ -24,20 +24,22 @@ bool cbDebugCreatethread(int argc, char* argv[])
             return false;
     }
     DWORD ThreadId = 0;
-    if(ThreaderCreateRemoteThread(Entry, true, reinterpret_cast<LPVOID>(Argument), &ThreadId) != 0)
+    auto hThread = CreateRemoteThread(fdProcessInfo->hProcess, nullptr, 0, LPTHREAD_START_ROUTINE(Entry), LPVOID(Argument), 0, &ThreadId);
+    if(!hThread)
     {
         dputs(QT_TRANSLATE_NOOP("DBG", "Create thread failed!"));
         return false;
     }
     else
     {
+        CloseHandle(hThread);
         char label[MAX_LABEL_SIZE];
         if(!LabelGet(Entry, label))
             label[0] = 0;
 #ifdef _WIN64
-        dprintf(QT_TRANSLATE_NOOP("DBG", "Thread %X created at %s %p(Argument=%llX)\n"), ThreadId, label, Entry, Argument);
+        dprintf(QT_TRANSLATE_NOOP("DBG", "Thread %s created at %s %p(Argument=%llX)\n"), formatpidtid(ThreadId).c_str(), label, Entry, Argument);
 #else //x86
-        dprintf(QT_TRANSLATE_NOOP("DBG", "Thread %X created at %s %p(Argument=%X)\n"), ThreadId, label, Entry, Argument);
+        dprintf(QT_TRANSLATE_NOOP("DBG", "Thread %s created at %s %p(Argument=%X)\n"), formatpidtid(ThreadId).c_str(), label, Entry, Argument);
 #endif
         varset("$result", ThreadId, false);
         return true;
@@ -50,18 +52,31 @@ bool cbDebugSwitchthread(int argc, char* argv[])
     if(argc > 1)
         if(!valfromstring(argv[1], &threadid, false))
             return false;
-    if(!ThreadIsValid((DWORD)threadid))  //check if the thread is valid
+    auto options = argc > 2 ? argv[2] : "";
+    bool quiet = !!strstr(options, "silent") || !!strstr(options, "quiet");
+    if(!ThreadIsValid((DWORD)threadid)) //check if the thread is valid
     {
-        dprintf(QT_TRANSLATE_NOOP("DBG", "Invalid thread %X\n"), DWORD(threadid));
+        dprintf(QT_TRANSLATE_NOOP("DBG", "Invalid thread %s\n"), formatpidtid((DWORD)threadid).c_str());
         return false;
     }
+    dbgclearattachmainthread(); //the pause command should respect this explicit choice
     //switch thread
-    if(ThreadGetId(hActiveThread) != threadid)
+    auto newThread = ThreadGetHandle((DWORD)threadid);
+    if(hActiveThread != newThread)
     {
-        hActiveThread = ThreadGetHandle((DWORD)threadid);
+        hActiveThread = newThread;
         HistoryClear();
-        DebugUpdateGuiAsync(GetContextDataEx(hActiveThread, UE_CIP), true);
-        dputs(QT_TRANSLATE_NOOP("DBG", "Thread switched!"));
+        if(!quiet)
+        {
+            DebugUpdateGuiAsync(GetContextDataEx(hActiveThread, UE_CIP), true);
+            dputs(QT_TRANSLATE_NOOP("DBG", "Thread switched!"));
+        }
+        else
+        {
+            // Update synchronously so a caller can perform follow-up navigation
+            // without a pending CIP update overriding it.
+            DebugUpdateGui(GetContextDataEx(hActiveThread, UE_CIP), true);
+        }
     }
     return true;
 }
@@ -72,9 +87,9 @@ bool cbDebugSuspendthread(int argc, char* argv[])
     if(argc > 1)
         if(!valfromstring(argv[1], &threadid, false))
             return false;
-    if(!ThreadIsValid((DWORD)threadid))  //check if the thread is valid
+    if(!ThreadIsValid((DWORD)threadid)) //check if the thread is valid
     {
-        dprintf(QT_TRANSLATE_NOOP("DBG", "Invalid thread %X\n"), DWORD(threadid));
+        dprintf(QT_TRANSLATE_NOOP("DBG", "Invalid thread %s\n"), formatpidtid((DWORD)threadid).c_str());
         return false;
     }
     //suspend thread
@@ -94,9 +109,9 @@ bool cbDebugResumethread(int argc, char* argv[])
     if(argc > 1)
         if(!valfromstring(argv[1], &threadid, false))
             return false;
-    if(!ThreadIsValid((DWORD)threadid))  //check if the thread is valid
+    if(!ThreadIsValid((DWORD)threadid)) //check if the thread is valid
     {
-        dprintf(QT_TRANSLATE_NOOP("DBG", "Invalid thread %X\n"), DWORD(threadid));
+        dprintf(QT_TRANSLATE_NOOP("DBG", "Invalid thread %s\n"), formatpidtid((DWORD)threadid).c_str());
         return false;
     }
     //resume thread
@@ -120,9 +135,9 @@ bool cbDebugKillthread(int argc, char* argv[])
     if(argc > 2)
         if(!valfromstring(argv[2], &exitcode, false))
             return false;
-    if(!ThreadIsValid((DWORD)threadid))  //check if the thread is valid
+    if(!ThreadIsValid((DWORD)threadid)) //check if the thread is valid
     {
-        dprintf(QT_TRANSLATE_NOOP("DBG", "Invalid thread %X\n"), DWORD(threadid));
+        dprintf(QT_TRANSLATE_NOOP("DBG", "Invalid thread %s\n"), formatpidtid((DWORD)threadid).c_str());
         return false;
     }
     //terminate thread
@@ -184,7 +199,7 @@ bool cbDebugSetPriority(int argc, char* argv[])
     }
     else
     {
-        switch(priority)  //check if the priority value is valid
+        switch((int)priority) //check if the priority value is valid
         {
         case THREAD_PRIORITY_NORMAL:
         case THREAD_PRIORITY_ABOVE_NORMAL:
@@ -199,9 +214,9 @@ bool cbDebugSetPriority(int argc, char* argv[])
             return false;
         }
     }
-    if(!ThreadIsValid((DWORD)threadid))  //check if the thread is valid
+    if(!ThreadIsValid((DWORD)threadid)) //check if the thread is valid
     {
-        dprintf(QT_TRANSLATE_NOOP("DBG", "Invalid thread %X\n"), DWORD(threadid));
+        dprintf(QT_TRANSLATE_NOOP("DBG", "Invalid thread %s\n"), formatpidtid((DWORD)threadid).c_str());
         return false;
     }
     //set thread priority
@@ -223,15 +238,15 @@ bool cbDebugSetthreadname(int argc, char* argv[])
     if(!valfromstring(argv[1], &threadid, false))
         return false;
     THREADINFO info;
-    if(!ThreadGetInfo(DWORD(threadid), info))
+    if(!ThreadGetInfo((DWORD)threadid, info))
     {
-        dprintf(QT_TRANSLATE_NOOP("DBG", "Invalid thread %X\n"), DWORD(threadid));
+        dprintf(QT_TRANSLATE_NOOP("DBG", "Invalid thread %s\n"), formatpidtid((DWORD)threadid).c_str());
         return false;
     }
     auto newname = argc > 2 ? argv[2] : "";
-    if(!ThreadSetName(DWORD(threadid), newname))
+    if(!ThreadSetName((DWORD)threadid, newname))
     {
-        dprintf(QT_TRANSLATE_NOOP("DBG", "Failed to change the name for thread %X\n"), DWORD(threadid));
+        dprintf(QT_TRANSLATE_NOOP("DBG", "Failed to change the name for thread %s\n"), formatpidtid((DWORD)threadid).c_str());
         return false;
     }
     if(!*info.threadName)

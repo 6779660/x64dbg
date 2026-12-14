@@ -25,7 +25,7 @@ static DWORD WINAPI scyllaThread(void* lpParam)
         FreeLibrary(hScylla);
         return 0;
     }
-    auto cip = GetContextDataEx(fdProcessInfo->hThread, UE_CIP);
+    auto cip = GetContextDataEx(hActiveThread, UE_CIP);
     auto cipModBase = ModBaseFromAddr(cip);
     ScyllaStartGui(fdProcessInfo->dwProcessId, (HINSTANCE)cipModBase, cip);
     FreeLibrary(hScylla);
@@ -49,16 +49,28 @@ bool cbInstrPluginLoad(int argc, char* argv[])
 {
     if(IsArgumentsLessThan(argc, 2))
         return false;
-    if(pluginload(argv[1]))
-        return true;
-    return false;
+    return pluginload(argv[1]);
 }
 
 bool cbInstrPluginUnload(int argc, char* argv[])
 {
     if(IsArgumentsLessThan(argc, 2))
         return false;
-    if(pluginunload(argv[1]))
-        return true;
-    return false;
+    return pluginunload(argv[1]);
+}
+
+bool cbInstrPluginReload(int argc, char* argv[])
+{
+    if(IsArgumentsLessThan(argc, 2))
+        return false;
+    if(!pluginunload(argv[1]))
+        return false;
+    if(argc <= 2)
+    {
+        auto text = StringUtils::Utf8ToUtf16(GuiTranslateText(QT_TRANSLATE_NOOP("DBG", "Press OK to reload the plugin...")));
+        auto title = StringUtils::Utf8ToUtf16(GuiTranslateText(QT_TRANSLATE_NOOP("DBG", "Reload")));
+        if(MessageBoxW(GuiGetWindowHandle(), text.c_str(), title.c_str(), MB_OKCANCEL) != IDOK)
+            return true;
+    }
+    return pluginload(argv[1]);
 }

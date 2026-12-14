@@ -1,17 +1,18 @@
 #include "animate.h"
 #include "x64dbg.h"
+#include "command.h"
 
-static char animate_command[deflen];
+char animate_command[deflen];
 static unsigned int animate_interval = 50;
 HANDLE hAnimateThread = nullptr;
 
 static DWORD WINAPI animateThread(void* arg1)
 {
+    auto ignoreError = settingboolget("Misc", "AnimateIgnoreError", false);
     while(animate_command[0] != 0)
     {
         auto beforeTime = GetTickCount();
-        if(!DbgCmdExecDirect(animate_command))
-            // An error occurs
+        if(!cmddirectexec(animate_command) && !ignoreError)
             break;
         auto currentTime = GetTickCount();
         if(currentTime < (beforeTime + animate_interval))
@@ -26,10 +27,11 @@ static DWORD WINAPI animateThread(void* arg1)
     return 0;
 }
 
-bool _dbg_animatecommand(const char* command)
+bool dbganimatecommand(const char* command)
 {
     if(command) // Animate command
     {
+        GuiAddStatusBarMessage(GuiTranslateText(QT_TRANSLATE_NOOP("DBG", "Animation started. Use the \"pause\" command to stop animation.")));
         strcpy_s(animate_command, command);
         if(hAnimateThread == nullptr)
         {
@@ -45,10 +47,7 @@ bool _dbg_animatecommand(const char* command)
 
 void _dbg_setanimateinterval(unsigned int milliseconds)
 {
-    if(milliseconds <= 20)
-        animate_interval = 20;
-    else
-        animate_interval = milliseconds;
+    animate_interval = milliseconds;
 }
 
 bool _dbg_isanimating()
